@@ -126,6 +126,7 @@ $ErrorActionPreference = 'Stop'
 
 $script:Inv = [System.Globalization.CultureInfo]::InvariantCulture
 $script:Warnings = New-Object 'System.Collections.Generic.List[string]'
+$script:YAxisSwapped = $false
 
 # CloudWatch の既定の系列色 (D3 category10 → category20 の淡色)
 $script:CwPalette = @(
@@ -229,7 +230,8 @@ function Get-UniqueSheetName {
         [string]$Name,
         [System.Collections.Generic.HashSet[string]]$Used
     )
-    $n = ($Name -replace '[\\/\?\*\[\]:]', '_').Trim().Trim("'")
+    # Excel の数式ではシート名の ! が参照の区切りになるため、禁止文字と同じく置換する
+    $n = ($Name -replace '[\\/\?\*\[\]:！!]', '_').Trim().Trim("'")
     if ([string]::IsNullOrWhiteSpace($n)) { $n = 'グラフ' }
     if ($n -ieq 'History') { $n = 'History_' }
     if ($n.Length -gt 31) { $n = $n.Substring(0, 31) }
@@ -290,20 +292,127 @@ function Read-TextFileAutoEncoding {
     }
 }
 
-# 区切り文字の推定 (カンマ / タブ / セミコロン)
+$rxOpt = [System.Text.RegularExpressions.RegexOptions]'Compiled, IgnoreCase, CultureInvariant'
+$script:RxDelimTime = [regex]::new('^(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}(?:[T\s]+\d{1,2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?(?:\s*(?:Z|GMT|UTC)?(?:[+-]\d{2}:?\d{2})?)?(?:\s*\(.*\))?)?|\d{1,2}/\d{1,2}/\d{4}(?:[,\s]+\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)?|\d{4}年\s*\d{1,2}月\s*\d{1,2}日.*|\d{10}(?:\.\d+)?|\d{13})$', $rxOpt)
+$script:RxDelimNum = [regex]::new('^[+-]?(?:\d+|\d{1,3}(?:[.,]\d{3})+)(?:[.,]\d+)?%?$|^[+-]?\d+(?:[.,]\d+)?[eE][+-]?\d+%?$', $rxOpt)
+
+# 引用符を考慮して 1 行を分割する
+function Split-DelimitedLine {
+    param([string]$Line, [string]$Delimiter)
+    $fields = New-Object 'System.Collections.Generic.List[string]'
+    $cur = New-Object System.Text.StringBuilder
+    $inQuote = $false
+    $delim = [char]$Delimiter
+    for ($i = 0; $i -lt $Line.Length; $i++) {
+        $ch = $Line[$i]
+        if ($ch -eq [char]'"') {
+            if ($inQuote -and ($i + 1) -lt $Line.Length -and $Line[$i + 1] -eq [char]'"') {
+                [void]$cur.Append('"')
+                $i++
+                continue
+            }
+            $inQuote = -not $inQuote
+            continue
+        }
+        if (-not $inQuote -and $ch -eq $delim) {
+            $fields.Add($cur.ToString())
+            [void]$cur.Clear()
+            continue
+        }
+        [void]$cur.Append($ch)
+    }
+    $fields.Add($cur.ToString())
+    return , $fields.ToArray()
+}
+
+# 区切り文字の推定 (カンマ / タブ / セミコロン)。
+# 文字数や「列が多い方」では、系列名のセミコロンや小数点のカンマを区切りと誤る。
+# 時刻らしい列と数値らしい列に分かれ、列数が揃う方を採用する
 function Get-CsvDelimiter {
     param([string]$Text)
     $head = $Text.Substring(0, [Math]::Min($Text.Length, 65536))
-    $lines = @($head -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 } | Select-Object -First 10)
-    $score = @{ ',' = 0; "`t" = 0; ';' = 0 }
-    foreach ($line in $lines) {
-        foreach ($d in @(',', "`t", ';')) {
-            $score[$d] += ($line.Length - $line.Replace($d, '').Length)
+    $lines = @($head -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 } | Select-Object -First 12)
+    if ($lines.Count -eq 0) { return ',' }
+    $best = ','
+    $bestRank = -1L
+    foreach ($d in @(',', "`t", ';')) {
+        $counts = @{}
+        $timeLines = 0
+        $numLines = 0
+        foreach ($line in $lines) {
+            $fields = Split-DelimitedLine -Line $line -Delimiter $d
+            $c = $fields.Length
+            if ($counts.ContainsKey($c)) { $counts[$c]++ } else { $counts[$c] = 1 }
+            $hasTime = $false
+            $hasNum = $false
+            foreach ($f in $fields) {
+                $u = $f.Trim()
+                # 分割し損ねた列には別の区切り文字が残る。それは時刻列と数えない
+                if (-not $hasTime -and $script:RxDelimTime.IsMatch($u) -and $u.IndexOf(',') -lt 0 -and $u.IndexOf(';') -lt 0 -and $u.IndexOf([char]9) -lt 0) { $hasTime = $true }
+                if (-not $hasNum -and $script:RxDelimNum.IsMatch($u)) { $hasNum = $true }
+            }
+            if ($hasTime) { $timeLines++ }
+            if ($hasNum) { $numLines++ }
+        }
+        $modeCount = 0
+        $modeFreq = 0
+        foreach ($k in @($counts.Keys)) {
+            $freq = [int]$counts[$k]
+            if ($freq -gt $modeFreq -or ($freq -eq $modeFreq -and [int]$k -gt $modeCount)) {
+                $modeFreq = $freq
+                $modeCount = [int]$k
+            }
+        }
+        if ($modeCount -lt 2) { continue }
+        if ($timeLines -lt 1) { continue }
+        # 時刻行を最優先し、過分割 (小数点やラベル内の記号) は列数が増えるので後回しにする
+        $rank = ([long]$timeLines * 1000000L) + ([long]$numLines * 1000L) - [long]$modeCount
+        if ($rank -gt $bestRank) { $bestRank = $rank; $best = $d }
+    }
+    return $best
+}
+
+# 小数点の判定。区切りがセミコロンだからといってドイツ語書式にはしない。
+# de-DE は "13.916" を 13916 と読むため、ピリオド小数のメトリクスが桁違いになる
+function Get-CwNumberCulture {
+    param($Rows)
+    $dotDec = 0
+    $commaDec = 0
+    $sampleRows = [Math]::Min($Rows.Count, 300)
+    for ($r = 0; $r -lt $sampleRows; $r++) {
+        $row = $Rows[$r]
+        $lim = [Math]::Min($row.Length, 32)
+        for ($c = 0; $c -lt $lim; $c++) {
+            $s = $row[$c]
+            if ([string]::IsNullOrWhiteSpace($s)) { continue }
+            $t = $s.Trim()
+            if ($t.EndsWith('%')) { $t = $t.Substring(0, $t.Length - 1).TrimEnd() }
+            if ($t.StartsWith('+') -or $t.StartsWith('-')) { $t = $t.Substring(1) }
+            if ($t -match '^(\d+)[.,](\d+)[eE][+-]?(\d+)$' -or $t -match '^(\d+)[eE][+-]?(\d+)$') {
+                if ($t.Contains(',')) { $commaDec++ } elseif ($t.Contains('.')) { $dotDec++ }
+                continue
+            }
+            if ($t.Length -eq 0 -or $t -match '[A-Za-z:年月日\-]') { continue }
+            if ($t -match '^\d{4}[./]\d{1,2}[./]\d{1,2}') { continue }
+            $dots = 0
+            $commas = 0
+            foreach ($ch in $t.ToCharArray()) {
+                if ($ch -eq '.') { $dots++ }
+                elseif ($ch -eq ',') { $commas++ }
+            }
+            if ($dots -eq 0 -and $commas -eq 0) { continue }
+            if ($dots -gt 0 -and $commas -gt 0) {
+                if ($t.LastIndexOf(',') -gt $t.LastIndexOf('.')) { $commaDec++ } else { $dotDec++ }
+                continue
+            }
+            if ($dots -gt 1) { $commaDec++; continue }
+            if ($commas -gt 1) { $dotDec++; continue }
+            # 区切りが 1 つだけなら小数点とみなす (13.916 を千区切りの 13916 と読まない)
+            if ($dots -eq 1) { $dotDec++ } else { $commaDec++ }
         }
     }
-    if ($score["`t"] -gt $score[','] -and $score["`t"] -ge $score[';']) { return "`t" }
-    if ($score[';'] -gt $score[',']) { return ';' }
-    return ','
+    if ($commaDec -gt $dotDec) { return [System.Globalization.CultureInfo]::GetCultureInfo('de-DE') }
+    return $script:Inv
 }
 
 # CSV テキスト → 行 (string[]) のリスト。引用符・改行入りフィールドにも対応
@@ -349,7 +458,6 @@ $script:MonthMap = @{
     jan = 1; feb = 2; mar = 3; apr = 4; may = 5; jun = 6; jul = 7; aug = 8; sep = 9; oct = 10; nov = 11; dec = 12
 }
 
-$rxOpt = [System.Text.RegularExpressions.RegexOptions]'Compiled, IgnoreCase, CultureInvariant'
 $zone = '(?:\s*(?<z>Z|(?:UTC|GMT)?\s*[+-]\d{1,2}(?::?\d{2})?|UTC|GMT))?'
 $hms = '(?<h>\d{1,2}):(?<mi>\d{2})(?::(?<s>\d{2})(?:[.,](?<f>\d{1,7}))?)?'
 $script:RxTimePatterns = @(
@@ -411,7 +519,8 @@ function ConvertTo-CwDateTime {
                 $mo = [int]$g['mo'].Value
             }
             $d = [int]$g['d'].Value
-            if ($mo -gt 12 -and $d -le 12) { $tmp = $mo; $mo = $d; $d = $tmp }
+            # 年が先頭の書式 (2026-13-02) まで日と月を入れ替えると、別の日付になる
+            if ($mo -gt 12 -and $d -le 12 -and $t -notmatch '^\d{4}[^\d]') { $tmp = $mo; $mo = $d; $d = $tmp }
             $h = 0; $mi = 0; $s = 0
             if ($g['h'].Success) { $h = [int]$g['h'].Value; $mi = [int]$g['mi'].Value }
             if ($g['s'].Success) { $s = [int]$g['s'].Value }
@@ -427,11 +536,14 @@ function ConvertTo-CwDateTime {
                 $dt = [datetime]::new($y, $mo, $d, $h, $mi, $s)
             }
             if ($g['f'].Success) {
-                $dt = $dt.AddTicks([long]([double]('0.' + $g['f'].Value) * 10000000))
+                # 0.1234567 秒を double 経由で ticks にすると 1 tick ずれることがある
+                $frac = $g['f'].Value
+                if ($frac.Length -gt 7) { $frac = $frac.Substring(0, 7) }
+                $dt = $dt.AddTicks([long]$frac.PadRight(7, '0'))
             }
         }
         catch {
-            return $null
+            continue
         }
         $hasZone = $false
         $offset = 0
@@ -539,11 +651,16 @@ function ConvertFrom-CwEpoch {
     if ($null -eq $Text) { return $null }
     $m = $script:RxEpoch.Match($Text.Trim())
     if (-not $m.Success) { return $null }
-    $epoch = [datetime]::new(1970, 1, 1, 0, 0, 0)
-    if ($m.Groups['ms'].Success) { $dt = $epoch.AddMilliseconds([double]$m.Groups['ms'].Value) }
-    else { $dt = $epoch.AddSeconds([double]::Parse($Text.Trim(), $script:Inv)) }
-    if ($dt.Year -lt 2000 -or $dt.Year -gt 2100) { return $null }
-    return (Convert-ToDisplayTime -ClockTime $dt -HasZone $true -OffsetMinutes 0)
+    try {
+        $epoch = [datetime]::new(1970, 1, 1, 0, 0, 0)
+        if ($m.Groups['ms'].Success) { $dt = $epoch.AddMilliseconds([double]$m.Groups['ms'].Value) }
+        else { $dt = $epoch.AddSeconds([double]::Parse($Text.Trim(), $script:Inv)) }
+        if ($dt.Year -lt 2000 -or $dt.Year -gt 2100) { return $null }
+        return (Convert-ToDisplayTime -ClockTime $dt -HasZone $true -OffsetMinutes 0)
+    }
+    catch {
+        return $null
+    }
 }
 
 $script:NumStyles = [System.Globalization.NumberStyles]'Float, AllowThousands'
@@ -592,7 +709,8 @@ function Complete-Series {
     $values = $Builder.Values.ToArray()
     $unique = New-Object 'System.Collections.Generic.HashSet[datetime]' -ArgumentList (, $times)
     if ($unique.Count -ne $times.Length) {
-        # 同じ時刻が複数ある場合は後の値を採用
+        # 同じ時刻が複数ある場合は後の値を採用。キー配列と値配列を別々に
+        # コピーすると対応が崩れる実装があるため、組のまま取り出す
         $map = New-Object 'System.Collections.Generic.Dictionary[datetime,double]'
         for ($i = 0; $i -lt $times.Length; $i++) {
             if ($map.ContainsKey($times[$i])) { $DuplicateCount.Value++ }
@@ -600,8 +718,12 @@ function Complete-Series {
         }
         $times = New-Object 'datetime[]' $map.Count
         $values = New-Object 'double[]' $map.Count
-        $map.Keys.CopyTo($times, 0)
-        $map.Values.CopyTo($values, 0)
+        $i = 0
+        foreach ($key in $map.Keys) {
+            $times[$i] = $key
+            $values[$i] = $map[$key]
+            $i++
+        }
     }
     [Array]::Sort($times, $values)
 
@@ -624,7 +746,12 @@ function Complete-Series {
         }
     }
     $period = Get-CwPeriodSeconds -Times $times
-    $hasSec = ($null -ne $first -and ($first.Second -ne 0 -or $first.Millisecond -ne 0)) -or ($period -gt 0 -and $period % 60 -ne 0)
+    $hasSec = ($period -gt 0 -and $period % 60 -ne 0)
+    if (-not $hasSec) {
+        foreach ($t in $times) {
+            if ($t.Second -ne 0 -or $t.Millisecond -ne 0) { $hasSec = $true; break }
+        }
+    }
     return [pscustomobject]@{
         Label      = $Builder.Label
         Times      = $times
@@ -644,38 +771,36 @@ function Complete-Series {
     }
 }
 
-# データ点の間隔 (秒) を推定。CloudWatch の時刻は期間 (Period) の境界に揃うため、間隔の最大公約数を使う
+# データ点の間隔 (秒) を推定する。
+# 最大公約数は、観測された間隔のどれとも一致しない小さい値 (900 秒と 1500 秒から 300 秒) に
+# なり、すべての点を孤立点にしてしまう。2 回以上現れる最小の間隔を期間とし、
+# それが中央値の 1/10 未満ならノイズとみなして中央値を使う
 function Get-CwPeriodSeconds {
     param([datetime[]]$Times)
     if ($null -eq $Times -or $Times.Length -lt 2) { return 0.0 }
-    $g = [long]0
-    $n = $Times.Length - 1
-    $deltas = New-Object 'long[]' $n
+    $freq = New-Object 'System.Collections.Generic.Dictionary[long,int]'
     $cnt = 0
-    for ($i = 1; $i -le $n; $i++) {
+    for ($i = 1; $i -lt $Times.Length; $i++) {
         $d = [long][Math]::Round(($Times[$i] - $Times[$i - 1]).TotalSeconds)
         if ($d -le 0) { continue }
-        $deltas[$cnt] = $d
         $cnt++
-        if ($g -eq 0) { $g = $d }
-        else {
-            $a = $g; $b = $d
-            while ($b -ne 0) { $t = $a % $b; $a = $b; $b = $t }
-            $g = $a
-        }
+        if ($freq.ContainsKey($d)) { $freq[$d]++ } else { $freq[$d] = 1 }
     }
     if ($cnt -eq 0) { return 0.0 }
-    $equal = 0
-    for ($i = 0; $i -lt $cnt; $i++) { if ($deltas[$i] -eq $g) { $equal++ } }
-    if ($equal -eq 0) {
-        # どの間隔も最大公約数と一致しない = 期間に揃っていない不規則な時刻。中央値を採用
-        $arr = New-Object 'long[]' $cnt
-        [Array]::Copy($deltas, $arr, $cnt)
-        [Array]::Sort($arr)
-        $median = $arr[[int][Math]::Floor($cnt / 2)]
-        if ($g * 10 -lt $median) { return [double]$median }
+    $repeatedMin = [long]0
+    foreach ($key in @($freq.Keys)) {
+        if ($freq[$key] -ge 2 -and ($repeatedMin -eq 0 -or $key -lt $repeatedMin)) { $repeatedMin = $key }
     }
-    return [double]$g
+    $arr = New-Object 'long[]' $cnt
+    $i = 0
+    foreach ($key in @($freq.Keys)) {
+        $n = $freq[$key]
+        for ($k = 0; $k -lt $n; $k++) { $arr[$i] = $key; $i++ }
+    }
+    [Array]::Sort($arr)
+    $median = $arr[[int][Math]::Floor(($cnt - 1) / 2)]
+    if ($repeatedMin -eq 0 -or ($repeatedMin * 10) -lt $median) { return [double]$median }
+    return [double]$repeatedMin
 }
 
 function Get-LocalOffsetText {
@@ -703,9 +828,8 @@ function Read-CwCsv {
     $text = $content.Text
     if ([string]::IsNullOrWhiteSpace($text)) { throw 'ファイルが空です。' }
     $delim = Get-CsvDelimiter -Text $text
-    if ($delim -eq ';') { $script:NumCulture = [System.Globalization.CultureInfo]::GetCultureInfo('de-DE') }
-    else { $script:NumCulture = $script:Inv }
     $rows = ConvertFrom-CsvTextRows -Text $text -Delimiter $delim
+    $script:NumCulture = Get-CwNumberCulture -Rows $rows
     if ($rows.Count -lt 2) { throw 'データ行がありません (2 行未満)。' }
 
     $maxCols = 0
@@ -1014,32 +1138,59 @@ function Read-CwCsv {
 # D3.js の tickIncrement と同じ考え方で目盛間隔 (1, 2, 5 × 10^n) を求める
 function Get-TickIncrement {
     param([double]$Start, [double]$Stop, [int]$Count)
-    $step0 = ($Stop - $Start) / [Math]::Max(1, $Count)
-    $power = [Math]::Floor([Math]::Log10($step0))
-    $err = $step0 / [Math]::Pow(10, $power)
-    $factor = 1
+    $span = $Stop - $Start
+    if ($span -le 0 -or [double]::IsNaN($span) -or [double]::IsInfinity($span)) { return 1.0 }
+    $step0 = $span / [Math]::Max(1, $Count)
+    if ($step0 -le 0 -or [double]::IsNaN($step0) -or [double]::IsInfinity($step0)) { return 1.0 }
+    $log = [Math]::Log10($step0)
+    if ([double]::IsNaN($log) -or [double]::IsInfinity($log)) { return $step0 }
+    # Log10(1000) が 2.999999999 になると間隔が 10 倍ずれる
+    $power = [Math]::Floor($log + 1e-12)
+    $base = [Math]::Pow(10, $power)
+    if ($base -le 0 -or [double]::IsInfinity($base) -or [double]::IsNaN($base)) { return $step0 }
+    $err = $step0 / $base
+    if ($err -ge 10) { $err /= 10.0; $base *= 10.0 }
+    $factor = 1.0
     if ($err -ge 7.0710678118654755) { $factor = 10 }
     elseif ($err -ge 3.1622776601683795) { $factor = 5 }
     elseif ($err -ge 1.4142135623730951) { $factor = 2 }
-    return $factor * [Math]::Pow(10, $power)
+    $step = $factor * $base
+    if ($step -le 0 -or [double]::IsNaN($step) -or [double]::IsInfinity($step)) { return $step0 }
+    return $step
 }
 
 function Get-RoundedScaleValue {
     param([double]$Value, [double]$Step)
-    $dec = [int][Math]::Max(0.0, [Math]::Min(15.0, 3.0 - [Math]::Floor([Math]::Log10($Step))))
-    return [Math]::Round($Value, $dec)
+    if ($Step -le 0 -or [double]::IsNaN($Step) -or [double]::IsInfinity($Step)) { return $Value }
+    $log = [Math]::Log10($Step)
+    if ([double]::IsNaN($log) -or [double]::IsInfinity($log)) { return $Value }
+    $dec = [int][Math]::Max(0.0, [Math]::Min(15.0, 3.0 - [Math]::Floor($log + 1e-12)))
+    return [Math]::Round($Value, $dec, [System.MidpointRounding]::AwayFromZero)
 }
 
-# Y 軸: データの最小～最大を「きりの良い」範囲に広げる (D3 の scale.nice() 相当)
+# Y 軸: データの最小～最大を「きりの良い」範囲に広げる (D3 の scale.nice() 相当)。
+# 自動の端はデータより内側に丸めない
 function Get-ValueAxisSpec {
     param([double]$Min, [double]$Max, [int]$Ticks)
     $fixMin = $null -ne $YAxisMin
     $fixMax = $null -ne $YAxisMax
     if ($fixMin) { $Min = [double]$YAxisMin }
     if ($fixMax) { $Max = [double]$YAxisMax }
+    if ($fixMin -and $fixMax -and $Min -gt $Max) {
+        $swap = $Min
+        $Min = $Max
+        $Max = $swap
+        if (-not $script:YAxisSwapped) {
+            $script:YAxisSwapped = $true
+            Write-Warn 'YAxisMin が YAxisMax より大きいため、入れ替えて使用します。'
+        }
+    }
+    $dataMin = $Min
+    $dataMax = $Max
     if ($Max -le $Min) {
-        $pad = [Math]::Abs($Min) * 0.1
-        if ($pad -eq 0) { $pad = 1 }
+        $basis = $(if ($fixMin) { $Min } else { $Max })
+        $pad = [Math]::Abs($basis) * 0.1
+        if ($pad -eq 0 -or [double]::IsNaN($pad)) { $pad = 1 }
         if ($fixMax -and -not $fixMin) { $Min = $Max - $pad }
         elseif ($fixMin -and -not $fixMax) { $Max = $Min + $pad }
         elseif (-not $fixMin -and -not $fixMax) {
@@ -1047,6 +1198,7 @@ function Get-ValueAxisSpec {
         }
         else { $Max = $Min + $pad }
     }
+    if ($Ticks -lt 2) { $Ticks = 2 }
     $prestep = 0.0
     $step = 0.0
     for ($k = 0; $k -lt 10; $k++) {
@@ -1054,12 +1206,38 @@ function Get-ValueAxisSpec {
         if ($step -eq $prestep) { break }
         if (-not $fixMin) { $Min = [Math]::Floor($Min / $step + 1e-9) * $step }
         if (-not $fixMax) { $Max = [Math]::Ceiling($Max / $step - 1e-9) * $step }
+        if ($Max -le $Min) { $Max = $Min + $step }
         $prestep = $step
     }
-    return @{
-        Min  = (Get-RoundedScaleValue -Value $Min -Step $step)
-        Max  = (Get-RoundedScaleValue -Value $Max -Step $step)
-        Step = $step
+    $Min = Get-RoundedScaleValue -Value $Min -Step $step
+    $Max = Get-RoundedScaleValue -Value $Max -Step $step
+    $step = Get-RoundedScaleValue -Value $step -Step $step
+    if ($step -le 0 -or [double]::IsNaN($step) -or [double]::IsInfinity($step)) {
+        $step = [Math]::Max(1.0, [Math]::Abs($Max - $Min))
+        if ($step -le 0) { $step = 1.0 }
+    }
+    if (-not $fixMin -and $Min -gt $dataMin) { $Min = Get-RoundedScaleValue -Value ($Min - $step) -Step $step }
+    if (-not $fixMax -and $Max -lt $dataMax) { $Max = Get-RoundedScaleValue -Value ($Max + $step) -Step $step }
+    if ($Max -le $Min) { $Max = $Min + $step }
+    return @{ Min = $Min; Max = $Max; Step = $step }
+}
+
+# 軸の最小・最大を、現在の自動範囲と矛盾しない順で設定する
+function Set-AxisMinMax {
+    param($Axis, [double]$Min, [double]$Max)
+    if ($Max -le $Min) { $Max = $Min + 1 }
+    try { $Axis.MinimumScaleIsAuto = $true } catch { }
+    try { $Axis.MaximumScaleIsAuto = $true } catch { }
+    $applied = $false
+    try {
+        $Axis.MinimumScale = $Min
+        $Axis.MaximumScale = $Max
+        $applied = $true
+    }
+    catch { }
+    if (-not $applied) {
+        $Axis.MaximumScale = $Max
+        $Axis.MinimumScale = $Min
     }
 }
 
@@ -1074,12 +1252,15 @@ function Get-TimeAxisSpec {
         $Start = $Start.AddSeconds(-$pad)
         $End = $End.AddSeconds($pad)
     }
-    $span = ($End - $Start).TotalSeconds
     $multiYear = $Start.Year -ne $End.Year
+    $crossDay = $Start.Date -ne $End.Date
     foreach ($u in $script:TimeUnits) {
-        if ($u -lt 60) { $fmt = 'hh:mm:ss'; $w = 58 }
+        if ($u -lt 60) {
+            if ($crossDay) { $fmt = 'mm/dd hh:mm:ss'; $w = 108 } else { $fmt = 'hh:mm:ss'; $w = 58 }
+        }
         elseif ($u -lt 86400) {
-            if ($span -le 86400) { $fmt = 'hh:mm'; $w = 46 } else { $fmt = 'mm/dd hh:mm'; $w = 82 }
+            # 日をまたぐと hh:mm だけでは 22:00 と翌日 02:00 が区別できない
+            if ($crossDay) { $fmt = 'mm/dd hh:mm'; $w = 82 } else { $fmt = 'hh:mm'; $w = 46 }
         }
         elseif ($multiYear) { $fmt = 'yyyy/mm/dd'; $w = 72 }
         else { $fmt = 'mm/dd'; $w = 44 }
@@ -1101,15 +1282,36 @@ function Get-TimeAxisSpec {
     }
 }
 
-# 数値の表示形式 (統計表用)
+# 数値の表示形式 (統計表用)。日本語版 Excel はセルの NumberFormat に "General" を受け付けない
 function Get-ValueNumberFormat {
     param($Series, [switch]$ForAverage)
-    if ($Series.IsInteger) { if ($ForAverage) { return '#,##0.0#' } else { return '#,##0' } }
+    if ($Series.IsInteger) {
+        # #,##0.0# は小数 2 桁で、227/8 = 28.375 が 28.38 と表示される
+        if ($ForAverage) { return '#,##0.0###' } else { return '#,##0' }
+    }
     $maxAbs = $Series.MaxAbs
-    if ($maxAbs -ge 1000) { return '#,##0.0#' }
-    if ($maxAbs -ge 1) { return '#,##0.0##' }
-    if ($maxAbs -ge 0.001) { return '0.0#####' }
-    return 'General'
+    if ($maxAbs -ge 1000) { return '#,##0.0###' }
+    if ($maxAbs -ge 1) { return '#,##0.0####' }
+    if ($maxAbs -ge 0.001) { return '0.0#######' }
+    return '0.00E+00'
+}
+
+# Y 軸は正負とも同じ単位 (k / M / G / T) にそろえる。条件付き書式は負の目盛に効かない
+function Get-AxisNumberFormat {
+    param([double]$Min, [double]$Max)
+    $maxAbs = [Math]::Max([Math]::Abs($Min), [Math]::Abs($Max))
+    $commas = $null
+    $suffix = $null
+    if ($maxAbs -ge 1e15) { $commas = ',,,,,'; $suffix = 'P' }
+    elseif ($maxAbs -ge 1e12) { $commas = ',,,,'; $suffix = 'T' }
+    elseif ($maxAbs -ge 1e9) { $commas = ',,,'; $suffix = 'G' }
+    elseif ($maxAbs -ge 1e6) { $commas = ',,'; $suffix = 'M' }
+    elseif ($maxAbs -ge 1e3) { $commas = ','; $suffix = 'k' }
+    elseif ($maxAbs -ge 1) { return '0.##' }
+    elseif ($maxAbs -ge 0.01) { return '0.0###' }
+    elseif ($maxAbs -gt 0) { return '0.00E+00' }
+    else { return '0' }
+    return ('0.0#' + $commas + '"' + $suffix + '";-0.0#' + $commas + '"' + $suffix + '";0')
 }
 
 # 利用者由来の文字列をセルに書く際、数式・日付として解釈されないよう先頭に ' を付ける
@@ -1150,10 +1352,10 @@ function Write-ChartSeriesData {
     $values = $Series.Values
     $n = $times.Length
     if ($n -eq 0) { return $null }
-    # 線を途切れさせる判定には、グラフ全体の期間 (全系列で最小の間隔) を使う。
-    # CloudWatch はグラフの期間ごとにデータ点を描くため、期間より疎な系列は点や短い線になる
-    $p = $DatasetPeriod
-    if ($p -le 0) { $p = $Series.Period }
+    # 線を途切れさせる判定は系列自身の間隔で行う。
+    # グラフ全体の最小間隔を使うと、1 分間隔の系列があるだけで 5 分間隔の系列がすべて孤立点になる
+    $p = $Series.Period
+    if ($p -le 0) { $p = $DatasetPeriod }
 
     # 1 回目: 期間の抜け (線を途切れさせる箇所) を数える
     $gapAfter = New-Object 'bool[]' $n
@@ -1269,17 +1471,30 @@ function Add-CwChart {
 
     # 系列 (データ点が多いと書式変更のたびに再描画されて遅くなるため、まず 1 点だけの仮データで
     #       作成して書式を整え、最後に全データを割り当てる)
-    $minV = $null; $maxV = $null
-    $added = New-Object 'System.Collections.Generic.List[object]'
+    # 孤立点の補助系列も 255 本の上限に含まれる
+    $pending = New-Object 'System.Collections.Generic.List[object]'
     for ($j = 0; $j -lt $Dataset.Series.Count; $j++) {
-        $s = $Dataset.Series[$j]
         $info = $SeriesData[$j]
         if ($null -eq $info) { continue }
-        if ($added.Count -ge 255) {
-            Write-Warn ('{0}: Excel のグラフは 255 系列までのため、以降の系列はグラフに表示しません。' -f $Dataset.File.Name)
-            break
-        }
-        $color = [int](ConvertTo-ExcelColor $script:CwPalette[$j % $script:CwPalette.Count])
+        $pending.Add(@{ SeriesObj = $Dataset.Series[$j]; Info = $info; Index = $j })
+    }
+    $markWanted = 0
+    foreach ($p in $pending) { if ($null -ne $p.Info.MarkXAddr) { $markWanted++ } }
+    $mainLimit = [Math]::Min($pending.Count, 255)
+    $markLimit = [Math]::Min($markWanted, 255 - $mainLimit)
+    if (($pending.Count + $markWanted) -gt 255) {
+        Write-Warn ('{0}: Excel のグラフは 255 系列までです。超えた系列、または孤立点のマーカーは表示しません。' -f $Dataset.File.Name)
+    }
+    $minV = $null; $maxV = $null
+    $added = New-Object 'System.Collections.Generic.List[object]'
+    $usedMarks = 0
+    for ($i = 0; $i -lt $mainLimit; $i++) {
+        $p = $pending[$i]
+        $s = $p.SeriesObj
+        $info = $p.Info
+        $useMark = $false
+        if ($null -ne $info.MarkXAddr -and $usedMarks -lt $markLimit) { $useMark = $true; $usedMarks++ }
+        $color = [int](ConvertTo-ExcelColor $script:CwPalette[$p.Index % $script:CwPalette.Count])
         $ser = $ch.SeriesCollection().NewSeries()
         $ser.Formula = [string]('=SERIES(' + $info.NameAddr + ',' + $info.FirstXAddr + ',' + $info.FirstYAddr + ',' + ($added.Count + 1) + ')')
         $ser.MarkerStyle = $xl.MarkerNone
@@ -1288,7 +1503,7 @@ function Add-CwChart {
         $ln.Visible = -1
         $ln.ForeColor.RGB = [int]$color
         $ln.Weight = 1.5
-        $added.Add(@{ Series = $ser; Info = $info; Color = $color; Order = ($added.Count + 1) })
+        $added.Add(@{ Series = $ser; Info = $info; Color = $color; Order = ($added.Count + 1); UseMark = $useMark })
         if ($null -eq $minV -or $s.Min -lt $minV) { $minV = $s.Min }
         if ($null -eq $maxV -or $s.Max -gt $maxV) { $maxV = $s.Max }
     }
@@ -1297,9 +1512,7 @@ function Add-CwChart {
     $plotWidth = [Math]::Max(120.0, $Width - 80.0)
     $ts = Get-TimeAxisSpec -Start $Dataset.Start -End $Dataset.End -PlotWidth $plotWidth -Period $Dataset.Period
     $ax = $ch.Axes($xl.Category)
-    $ax.MaximumScale = [double]$ts.Max
-    $ax.MinimumScale = [double]$ts.Min
-    $ax.MaximumScale = [double]$ts.Max
+    Set-AxisMinMax -Axis $ax -Min ([double]$ts.Min) -Max ([double]$ts.Max)
     $ax.MajorUnit = [double]$ts.Unit
     $ax.HasMajorGridlines = $false
     $ax.HasMinorGridlines = $false
@@ -1316,12 +1529,10 @@ function Add-CwChart {
     # Y 軸 (値)
     if ($null -eq $minV) { $minV = 0.0; $maxV = 1.0 }
     $ticks = [int][Math]::Max(3.0, [Math]::Min(8.0, [Math]::Floor(($Height - 90.0) / 38.0)))
-    $vs = Get-ValueAxisSpec -Min $minV -Max $maxV -Ticks $ticks
+    $vs = Get-ValueAxisSpec -Min ([double]$minV) -Max ([double]$maxV) -Ticks $ticks
     $ay = $ch.Axes($xl.Value)
-    $ay.MaximumScale = [double]$vs.Max
-    $ay.MinimumScale = [double]$vs.Min
-    $ay.MaximumScale = [double]$vs.Max
-    $ay.MajorUnit = [double]$vs.Step
+    Set-AxisMinMax -Axis $ay -Min ([double]$vs.Min) -Max ([double]$vs.Max)
+    try { $ay.MajorUnit = [double]$vs.Step } catch { }
     $ay.HasMajorGridlines = $true
     $ay.MajorGridlines.Format.Line.Visible = -1
     $ay.MajorGridlines.Format.Line.ForeColor.RGB = [int](ConvertTo-ExcelColor $script:ColorGrid)
@@ -1329,7 +1540,7 @@ function Add-CwChart {
     $ay.HasMinorGridlines = $false
     $ay.MajorTickMark = $xl.TickNone
     $ay.Format.Line.Visible = 0
-    $ay.TickLabels.NumberFormat = '[>=1000000]0.0#,,"M";[>=1000]0.0#,"k";General'
+    try { $ay.TickLabels.NumberFormat = Get-AxisNumberFormat -Min ([double]$vs.Min) -Max ([double]$vs.Max) } catch { }
     Set-FontStyle -Font $ay.TickLabels.Font -Size 9 -HexColor $script:ColorText
     $ay.Crosses = $xl.AxisCrossesMinimum
     if ($Dataset.Unit) {
@@ -1374,7 +1585,7 @@ function Add-CwChart {
     $order = $mainCount
     foreach ($a in $added) {
         $info = $a.Info
-        if ($null -eq $info.MarkXAddr) { continue }
+        if (-not $a.UseMark) { continue }
         $order++
         $ms = $ch.SeriesCollection().NewSeries()
         $ms.Formula = [string]('=SERIES(' + $info.MarkName + ',' + $info.MarkXAddr + ',' + $info.MarkYAddr + ',' + $order + ')')
@@ -1449,9 +1660,13 @@ function Add-DataSheet {
     # ---- 見出し ----
     $ws.Cells(1, 1).Value2 = [string](ConvertTo-CellText $Dataset.Title)
     Set-FontStyle -Font $ws.Cells(1, 1).Font -Size 14 -HexColor $script:ColorTitle -Bold $true
+    $periodLabel = Format-Duration $Dataset.Period
+    $seenPeriod = New-Object 'System.Collections.Generic.HashSet[double]'
+    foreach ($s in $Dataset.Series) { if ($s.Period -gt 0) { [void]$seenPeriod.Add([double]$s.Period) } }
+    if ($seenPeriod.Count -gt 1) { $periodLabel = '系列ごと' }
     $info = 'ファイル: {0}　／　期間: {1} ～ {2}　／　推定間隔: {3}　／　系列数: {4}　／　タイムゾーン: {5}' -f `
         $Dataset.File.Name, (Format-DateText $Dataset.Start $Dataset.HasSeconds), (Format-DateText $Dataset.End $Dataset.HasSeconds),
-        (Format-Duration $Dataset.Period), $nS, $Dataset.TzLabel
+        $periodLabel, $nS, $Dataset.TzLabel
     $ws.Cells(2, 1).Value2 = [string](ConvertTo-CellText $info)
     Set-FontStyle -Font $ws.Cells(2, 1).Font -Size 9 -HexColor $script:ColorText
     [void]$ws.Hyperlinks.Add($ws.Cells(3, 1), '', ((Get-SheetRef $DashboardName) + '!A1'), 'ダッシュボードへ移動', '« ダッシュボード')
@@ -1603,7 +1818,7 @@ function Write-SummarySheet {
     Set-HeaderStyle $Sheet.Range($Sheet.Cells($top, 1), $Sheet.Cells($top, $nC))
     Set-TableBorder $rng
     $Sheet.Range($Sheet.Cells($top + 1, 4), $Sheet.Cells($last, 4)).NumberFormat = '#,##0'
-    $Sheet.Range($Sheet.Cells($top + 1, 10), $Sheet.Cells($last, 11)).NumberFormat = 'yyyy/mm/dd hh:mm'
+    $anySec = $false
     for ($i = 0; $i -lt $Rows.Count; $i++) {
         $row = $Rows[$i]
         $r = $top + 1 + $i
@@ -1611,13 +1826,17 @@ function Write-SummarySheet {
             $Sheet.Range($Sheet.Cells($r, 5), $Sheet.Cells($r, 9)).NumberFormat = $row.Format
             $Sheet.Cells($r, 7).NumberFormat = $row.AvgFormat
         }
+        $dateFmt = 'yyyy/mm/dd hh:mm'
+        if ($row.WithSeconds) { $dateFmt = 'yyyy/mm/dd hh:mm:ss'; $anySec = $true }
+        $Sheet.Range($Sheet.Cells($r, 10), $Sheet.Cells($r, 11)).NumberFormat = $dateFmt
         $Sheet.Cells($r, 3).Characters(1, 1).Font.Color = [int]$row.Color
     }
     foreach ($lnk in $Links) {
         $cell = $Sheet.Cells($top + 1 + $lnk.RowIndex, 2)
         [void]$Sheet.Hyperlinks.Add($cell, '', ((Get-SheetRef $lnk.SheetName) + '!A1'), 'シートへ移動', [System.Reflection.Missing]::Value)
     }
-    $widths = @(7, 30, 34, 11, 12, 12, 12, 14, 12, 17, 17, 10, 10, 34, 26)
+    $dateWidth = $(if ($anySec) { 20 } else { 17 })
+    $widths = @(7, 30, 34, 11, 12, 12, 12, 14, 12, $dateWidth, $dateWidth, 10, 10, 34, 26)
     for ($k = 0; $k -lt $nC; $k++) { $Sheet.Columns($k + 1).ColumnWidth = [double]$widths[$k] }
     $Sheet.Range($Sheet.Cells($top + 1, 2), $Sheet.Cells($last, 3)).WrapText = $true
     [void]$rng.AutoFilter()
@@ -1896,10 +2115,11 @@ function Invoke-Main {
                     $unitText, (ConvertTo-CellText $ds.File.Name), $ds.Layout
                 )
                 $summaryRows.Add([pscustomobject]@{
-                        Cells     = $cells
-                        Format    = $fmt
-                        AvgFormat = $avgFmt
-                        Color     = [int](ConvertTo-ExcelColor $script:CwPalette[$j % $script:CwPalette.Count])
+                        Cells        = $cells
+                        Format       = $fmt
+                        AvgFormat    = $avgFmt
+                        Color        = [int](ConvertTo-ExcelColor $script:CwPalette[$j % $script:CwPalette.Count])
+                        WithSeconds  = [bool]($s.Count -gt 0 -and $s.HasSeconds)
                     })
             }
             $seriesData = $null
