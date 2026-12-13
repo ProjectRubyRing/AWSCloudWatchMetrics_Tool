@@ -128,15 +128,110 @@ Label,"a,b",b
     $ds = Read-TestCsv "Timestamp,Value`n2026-01-01,1`n2026-01-02T00:00:00Z,2"
     Assert-Equal $script:Warnings.Count 1 '時刻のタイムゾーン混在を警告'
 
+    # IP アドレスやバージョン番号で de-DE と誤判定して小数が桁違いにならないこと
+    $ds = Read-TestCsv "Timestamp,HostIP,Version,Value`n2026-01-01 00:00,10.0.1.5,1.2.3,13.916`n2026-01-01 00:05,10.0.1.5,1.2.3,13.5"
+    Assert-Equal $ds.Series[0].Values[0] 13.916 'IPv4/バージョン混在でもピリオド小数を保持'
+    Assert-Equal $ds.Series[0].Values[1] 13.5 'IPv4/バージョン混在でも 13.5 を 135 と誤読しない'
+
+    # カンマ区切り CSV 内で Excel が保存した千区切り整数 ("1,234") を小数 1.234 と誤読しないこと
+    $ds = Read-TestCsv "`"Timestamp`",`"Count`"`n`"2026-01-01 00:00`",`"1,234`"`n`"2026-01-01 00:05`",`"5,678`""
+    Assert-Equal $ds.Series[0].Values[0] 1234 'カンマ区切り CSV の千区切り整数 1,234'
+    Assert-Equal $ds.Series[0].Values[1] 5678 'カンマ区切り CSV の千区切り整数 5,678'
+
+    # ナノ秒 ISO 時刻、AM/PM、日本語 午前/午後、一貫した dd/MM/yyyy、不正な 24:00:00.500
+    $ds = Read-TestCsv "Timestamp,Value`n2026-12-01T09:00:00.123456789Z,10`n2026-12-01T24:00:00.500Z,99"
+    Assert-Equal $ds.Series[0].Count 1 'ナノ秒は受理し 24:00:00.500 は除外'
+    Assert-Equal ($ds.Start.Ticks % 10000000) 1234567 'ナノ秒を 7 桁ティックに丸めて保持'
+    $ds = Read-TestCsv "Timestamp,Value`n2026/12/1 1:30:00 PM,1`n2026年12月1日 午後2時15分,2"
+    Assert-Equal $ds.Series[0].Times[0] ([datetime]'2026-12-01T13:30:00') 'yyyy/MM/dd PM 表記'
+    Assert-Equal $ds.Series[0].Times[1] ([datetime]'2026-12-01T14:15:00') '日本語 午後 表記'
+    $ds = Read-TestCsv "Timestamp,Value`n01/12/2026 09:00,1`n13/12/2026 09:00,2"
+    Assert-Equal $ds.Series[0].Times[0] ([datetime]'2026-12-01T09:00:00') 'dd/MM/yyyy 列で 1～12 日も日/月/年で一貫解釈'
+    Assert-Equal $ds.Series[0].Times[1] ([datetime]'2026-12-13T09:00:00') 'dd/MM/yyyy 列の 13 日'
+
+    # 時刻見出しのタイムゾーン表記 (UTC / JST) を自動解釈すること
+    $ds = Read-TestCsv "Timestamp (JST),CPU`n2026/12/01 09:00:00,10`n2026/12/01 09:05:00,25"
+    Assert-Equal $ds.Start ([datetime]'2026-12-01T00:00:00') '見出し (JST) から UTC へ変換'
+    Assert-Equal $ds.TzLabel 'UTC' '見出しタイムゾーンを認識したラベル'
+    Assert-Equal $ds.Series[0].MaxTime ([datetime]'2026-12-01T00:05:00') '最大発生日時 (MaxTime) を記録'
+
+    # CloudWatch の複数メタ情報行 (Id / Label / Unit / Timestamp) から系列名と単位を取得
+    $ds = Read-TestCsv "Id,m1,m2`nLabel,web-1 CPU,web-2 CPU`nUnit,Percent,Percent`n2026-01-01T00:00:00Z,12.3,45.6"
+    Assert-Equal $ds.Series[0].Label 'web-1 CPU' 'Unit 行が直前にあっても Label 行を系列名に使用'
+    Assert-Equal $ds.Series[1].Label 'web-2 CPU' '2 系列目も Label 行を使用'
+    Assert-Equal $ds.Unit 'Percent' 'Unit メタ情報行から単位を抽出'
+    $ds = Read-TestCsv "Id,m1,m2`nLabel,CPU,Net`nTimestamp,,`n2026-01-01T00:00:00Z,12.3,456"
+    Assert-Equal $ds.Series[0].Label 'CPU' 'Timestamp,, の上にある Label 行を系列名に使用'
+
+    # 1 行のみの縦持ち CSV (複数時刻列あり) を横方向と誤判定しないこと
+    $ds = Read-TestCsv "Timestamp,EndTime,Value`n2026-01-01T00:00:00Z,2026-01-01T00:05:00Z,42"
+    Assert-Equal $ds.Series[0].Last 42 '1 行のみの縦方向複数時刻列 CSV'
+
+    # 縦持ちで数値ラベル + CloudWatch 統計名 (Average) を正しく系列ラベルとみなすこと
+    $ds = Read-TestCsv "Timestamp,Label,Average`n2026-01-01,200,10`n2026-01-01,500,2"
+    Assert-Equal $ds.Series.Count 2 '数値ラベル + Average 列を縦持ち系列として分離'
+    Assert-Equal $ds.Series[0].Label '200' 'HTTP ステータス等の数値ラベルを保持'
+
+    # 多系列でエラー数のように 2 点しか無い極端にまばらな系列が、空欄をまたいで直線接続されないこと
+    $sparseLines = for ($i = 0; $i -lt 20; $i++) {
+        $ts = ([datetime]'2026-01-01T00:00:00Z').AddMinutes($i * 5).ToString('yyyy-MM-ddTHH:mm:ssZ')
+        $err = if ($i -eq 2) { '5' } elseif ($i -eq 16) { '9' } else { '' }
+        "$ts,100,$err"
+    }
+    $ds = Read-TestCsv ("Timestamp,Invocations,Errors`n" + ($sparseLines -join "`n"))
+    Assert-Equal $ds.Series[1].Period 300 '2 点だけのまばらな系列は表全体の 5 分間隔を採用'
+
+    # 規則的な遅い間隔 (15 分) と速い間隔 (5 分) の混在は、遅い系列の間隔を維持すること
+    $mixedPeriodLines = for ($i = 0; $i -lt 12; $i++) {
+        $ts = ([datetime]'2026-01-01T00:00:00Z').AddMinutes($i * 5).ToString('yyyy-MM-ddTHH:mm:ssZ')
+        $slow = if ($i % 3 -eq 0) { [string]($i + 1) } else { '' }
+        "$ts,100,$slow"
+    }
+    $ds = Read-TestCsv ("Timestamp,Fast5m,Slow15m`n" + ($mixedPeriodLines -join "`n"))
+    Assert-Equal $ds.Series[1].Period 900 '繰り返しのある 15 分間隔系列は 900 秒を維持'
+
+    # メタ情報行が 12 行を超えるセミコロン CSV でも区切り文字を正しく判定すること
+    $manyMeta = (1..15 | ForEach-Object { "Meta$_" }) -join "`n"
+    $ds = Read-TestCsv ($manyMeta + "`nTimestamp;Value`n2026-01-01;1,5`n2026-01-02;2,5")
+    Assert-Equal $ds.Series[0].Last 2.5 '15 行メタ情報付きセミコロン CSV'
+
+    # シート名の 31 文字切り詰めによる末尾アポストロフィと制御文字の除去
+    $usedNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $sn1 = Get-UniqueSheetName -Name (('a' * 30) + "'bbb") -Used $usedNames
+    Assert-Equal ($sn1.Length -le 31 -and -not $sn1.EndsWith("'")) $true '31 文字切り詰め後の末尾アポストロフィ除去'
+    $sn2 = Get-UniqueSheetName -Name "abc`tdef`n" -Used $usedNames
+    Assert-Equal ($sn2 -notmatch '[\x00-\x1F]') $true 'シート名から制御文字を除去'
+
     $YAxisMin = 1.23456789
     $YAxisMax = 10000
     $axis = Get-ValueAxisSpec -Min 1 -Max 10 -Ticks 5
     Assert-Equal $axis.Min $YAxisMin '固定した軸の端を丸めない'
+    $YAxisMin = [double]::NaN; $YAxisMax = [double]::PositiveInfinity
+    $axis = Get-ValueAxisSpec -Min 1 -Max 10 -Ticks 5
+    Assert-Equal ($axis.Min -le 1 -and $axis.Max -ge 10) $true 'NaN/Infinity の軸固定指定を安全に無視'
     $YAxisMin = $null; $YAxisMax = $null
     $axis = Get-ValueAxisSpec -Min 1e-20 -Max 5e-20 -Ticks 4
     Assert-Equal ($axis.Step -lt 1e-19 -and $axis.Step -gt 0) $true '微小な目盛'
+    Assert-Equal (Get-AxisNumberFormat 0 50 10) '#,##0' '整数目盛で末尾の小数点を表示しない'
+    Assert-Equal (Get-AxisNumberFormat 0 1 0.25) '0.00' '0.25 刻みの小数書式'
+    Assert-Equal (Get-AxisNumberFormat 0 10 2.5) '0.0' '2.5 刻みの小数書式'
+    Assert-Equal (Get-AxisNumberFormat 1.25 10 2) '0.0#' '非整数端の小数書式'
     Assert-Equal (Get-AxisNumberFormat 1000000 1000005 1) '0.0#####,,"M";-0.0#####,,"M";0' '接近した目盛を区別する小数桁'
     Assert-Equal (ConvertTo-CellText '=1+1') "'=1+1" 'セルへの数式混入を防ぐ'
+
+    # 高速 C# コア (CwFastCore) と PowerShell 実装の一致を検証
+    if (Initialize-CwFastCore) {
+        $repCs = $false
+        $pCs = [CwFastCore]::GetPeriodSeconds($errors.Times, [ref]$repCs)
+        Assert-Equal $pCs 300 'CwFastCore の期間推定'
+        Assert-Equal $repCs $true 'CwFastCore の繰り返し判定'
+        $mArr = $null; $mkArr = $null; $allIso = $false; $rN = 0
+        $okArr = [CwFastCore]::BuildChartArrays($errors.Times, $errors.Values, 300.0, "'err", "'err (孤立点)", [ref]$mArr, [ref]$mkArr, [ref]$allIso, [ref]$rN)
+        Assert-Equal $okArr $true 'CwFastCore のグラフ配列生成'
+        Assert-Equal $mArr.GetLength(0) 12 'CwFastCore の欠損挿入行数'
+        Assert-Equal $mkArr[1, 1] 16 'CwFastCore の先頭孤立点'
+        Assert-Equal $mkArr[2, 1] 29 'CwFastCore の末尾孤立点'
+    }
 
     $dest = Join-Path $work '出力.xlsx'
     $saved = Join-Path $work '一時.xlsx'
@@ -160,6 +255,9 @@ Label,"a,b",b
     $InputPath = @($testFile)
     Invoke-Main 6>$null
     Assert-Equal $script:ExitCode 1 '全件読み込み失敗'
+    $InputPath = @($samples)
+    Invoke-Main 6>$null
+    Assert-Equal $script:ExitCode 0 '連続実行時に前回の警告を持ち越さない'
 
     if ($WithExcel) {
         $report = Join-Path $work 'sample.xlsx'
@@ -168,11 +266,27 @@ Label,"a,b",b
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $archive = [IO.Compression.ZipFile]::OpenRead($report)
         try {
-            Assert-Equal @($archive.Entries | Where-Object FullName -Match '^xl/charts/chart\d+\.xml$').Count 8 'ダッシュボードと個別のグラフ数'
+            $chartEntries = @($archive.Entries | Where-Object FullName -Match '^xl/charts/chart\d+\.xml$')
+            Assert-Equal $chartEntries.Count 8 'ダッシュボードと個別のグラフ数'
+            $hasTrailingDotFmt = $false
+            foreach ($ce in $chartEntries) {
+                $sr = [IO.StreamReader]::new($ce.Open())
+                try { $cx = $sr.ReadToEnd() } finally { $sr.Dispose() }
+                if ($cx.Contains('formatCode="0.##"')) { $hasTrailingDotFmt = $true }
+            }
+            Assert-Equal $hasTrailingDotFmt $false 'Y 軸書式に 0.## (末尾小数点) が残らない'
             $reader = [IO.StreamReader]::new($archive.GetEntry('xl/workbook.xml').Open())
             try { $book = [xml]$reader.ReadToEnd() } finally { $reader.Dispose() }
             Assert-Equal $book.workbook.sheets.sheet.Count 7 'シート数'
             Assert-Equal $book.workbook.sheets.sheet[-1].state 'hidden' 'グラフ用データの非表示'
+            # データシート (sheet3) の見出し行・日時列固定 (FreezePanes) が有効であること
+            $s3r = [IO.StreamReader]::new($archive.GetEntry('xl/worksheets/sheet3.xml').Open())
+            try { $s3Xml = $s3r.ReadToEnd() } finally { $s3r.Dispose() }
+            Assert-Equal ($s3Xml -match 'state="frozen') $true 'データシートのウィンドウ枠固定が有効'
+            # 一覧シート (sheet2) で全 7 系列行 + 戻るリンクの計 8 件のハイパーリンクがあること
+            $s2r = [IO.StreamReader]::new($archive.GetEntry('xl/worksheets/sheet2.xml').Open())
+            try { $s2Xml = $s2r.ReadToEnd() } finally { $s2r.Dispose() }
+            Assert-Equal ([regex]::Matches($s2Xml, '<hyperlink ').Count) 8 '一覧シートの全行ハイパーリンク'
         }
         finally { $archive.Dispose() }
     }

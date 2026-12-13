@@ -12,7 +12,7 @@ rem ===========================================================================
 setlocal
 set "OPTIONS="
 
-powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File "%~dp0CloudWatchCsvToExcel.ps1" %* %OPTIONS%
+powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File "%~dp0CloudWatchCsvToExcel.ps1" %OPTIONS% %*
 set "RC=%ERRORLEVEL%"
 if not "%RC%"=="0" (
     echo.
