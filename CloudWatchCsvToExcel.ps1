@@ -28,6 +28,7 @@
 .PARAMETER OutputPath
     出力する .xlsx のパス。省略時は入力フォルダー内に
     「CloudWatchMetrics_<フォルダー名>_yyyyMMdd_HHmmss.xlsx」を作成します。
+    同名のファイルが既にある場合は末尾に連番を追加し、元のファイルを残します。
 
 .PARAMETER Recurse
     サブフォルダー内の CSV も対象にします。
@@ -67,6 +68,9 @@
 .PARAMETER NoOpen
     作成後に Excel でブックを開きません。
 
+.PARAMETER CheckOnly
+    CSV の読み込みと集計までを実行します。Excel の起動とファイルの保存は行いません。
+
 .EXAMPLE
     .\CloudWatchCsvToExcel.ps1
     フォルダー選択ダイアログで CSV フォルダーを選び、Excel ブックを作成して開きます。
@@ -81,7 +85,7 @@
 
 .NOTES
     動作環境 : Windows 11 / Windows PowerShell 5.1 / Microsoft Excel (デスクトップ版 2016 以降、Microsoft 365)
-    終了コード: 0 = 正常終了、1 = エラー、2 = 一部の CSV をスキップして終了
+    終了コード: 0 = 正常終了、1 = エラー、2 = 警告あり
 #>
 [CmdletBinding()]
 param(
@@ -114,7 +118,9 @@ param(
 
     [string]$FontName = 'Meiryo UI',
 
-    [switch]$NoOpen
+    [switch]$NoOpen,
+
+    [switch]$CheckOnly
 )
 
 Set-StrictMode -Version 2.0
@@ -293,12 +299,12 @@ function Read-TextFileAutoEncoding {
 }
 
 $rxOpt = [System.Text.RegularExpressions.RegexOptions]'Compiled, IgnoreCase, CultureInvariant'
-$script:RxDelimTime = [regex]::new('^(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}(?:[T\s]+\d{1,2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?(?:\s*(?:Z|GMT|UTC)?(?:[+-]\d{2}:?\d{2})?)?(?:\s*\(.*\))?)?|\d{1,2}/\d{1,2}/\d{4}(?:[,\s]+\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)?|\d{4}年\s*\d{1,2}月\s*\d{1,2}日.*|\d{10}(?:\.\d+)?|\d{13})$', $rxOpt)
 $script:RxDelimNum = [regex]::new('^[+-]?(?:\d+|\d{1,3}(?:[.,]\d{3})+)(?:[.,]\d+)?%?$|^[+-]?\d+(?:[.,]\d+)?[eE][+-]?\d+%?$', $rxOpt)
 
 # 引用符を考慮して 1 行を分割する
 function Split-DelimitedLine {
     param([string]$Line, [string]$Delimiter)
+    if (-not $Line.Contains('"')) { return , $Line.Split([char]$Delimiter) }
     $fields = New-Object 'System.Collections.Generic.List[string]'
     $cur = New-Object System.Text.StringBuilder
     $inQuote = $false
@@ -336,6 +342,8 @@ function Get-CsvDelimiter {
     $best = ','
     $bestRank = -1L
     foreach ($d in @(',', "`t", ';')) {
+        # 時刻を横に並べた長い見出しを、含まれていない区切り文字で再走査しない。
+        if ($head.IndexOf([char]$d) -lt 0) { continue }
         $counts = @{}
         $timeLines = 0
         $numLines = 0
@@ -347,8 +355,15 @@ function Get-CsvDelimiter {
             $hasNum = $false
             foreach ($f in $fields) {
                 $u = $f.Trim()
-                # 分割し損ねた列には別の区切り文字が残る。それは時刻列と数えない
-                if (-not $hasTime -and $script:RxDelimTime.IsMatch($u) -and $u.IndexOf(',') -lt 0 -and $u.IndexOf(';') -lt 0 -and $u.IndexOf([char]9) -lt 0) { $hasTime = $true }
+                # 英語の月名や GMT を含め、読み込み時と同じ時刻書式を使う。
+                if (-not $hasTime -and $u.Length -ge 8 -and $u.Length -le 80) {
+                    if ($script:RxEpoch.IsMatch($u)) { $hasTime = $true }
+                    else {
+                        foreach ($rx in $script:RxTimePatterns) {
+                            if ($rx.IsMatch($u)) { $hasTime = $true; break }
+                        }
+                    }
+                }
                 if (-not $hasNum -and $script:RxDelimNum.IsMatch($u)) { $hasNum = $true }
             }
             if ($hasTime) { $timeLines++ }
@@ -378,38 +393,21 @@ function Get-CwNumberCulture {
     param($Rows)
     $dotDec = 0
     $commaDec = 0
-    $sampleRows = [Math]::Min($Rows.Count, 300)
-    for ($r = 0; $r -lt $sampleRows; $r++) {
-        $row = $Rows[$r]
-        $lim = [Math]::Min($row.Length, 32)
-        for ($c = 0; $c -lt $lim; $c++) {
-            $s = $row[$c]
-            if ([string]::IsNullOrWhiteSpace($s)) { continue }
-            $t = $s.Trim()
-            if ($t.EndsWith('%')) { $t = $t.Substring(0, $t.Length - 1).TrimEnd() }
-            if ($t.StartsWith('+') -or $t.StartsWith('-')) { $t = $t.Substring(1) }
-            if ($t -match '^(\d+)[.,](\d+)[eE][+-]?(\d+)$' -or $t -match '^(\d+)[eE][+-]?(\d+)$') {
-                if ($t.Contains(',')) { $commaDec++ } elseif ($t.Contains('.')) { $dotDec++ }
-                continue
-            }
-            if ($t.Length -eq 0 -or $t -match '[A-Za-z:年月日\-]') { continue }
-            if ($t -match '^\d{4}[./]\d{1,2}[./]\d{1,2}') { continue }
-            $dots = 0
-            $commas = 0
-            foreach ($ch in $t.ToCharArray()) {
-                if ($ch -eq '.') { $dots++ }
-                elseif ($ch -eq ',') { $commas++ }
-            }
-            if ($dots -eq 0 -and $commas -eq 0) { continue }
-            if ($dots -gt 0 -and $commas -gt 0) {
-                if ($t.LastIndexOf(',') -gt $t.LastIndexOf('.')) { $commaDec++ } else { $dotDec++ }
-                continue
-            }
-            if ($dots -gt 1) { $commaDec++; continue }
-            if ($commas -gt 1) { $dotDec++; continue }
-            # 区切りが 1 つだけなら小数点とみなす (13.916 を千区切りの 13916 と読まない)
-            if ($dots -eq 1) { $dotDec++ } else { $commaDec++ }
+    # 先頭が整数や欠損だけなら、後続の小数も探す。英数字を含むラベルは判定に使わない。
+    $decimal = [regex]::new('^[+-]?\d+(?:[.,]\d+)+(?:[eE][+-]?\d+)?\s*%?$', $rxOpt)
+    for ($r = 0; $r -lt $Rows.Count; $r++) {
+        foreach ($t in $Rows[$r]) {
+            if ($t.Length -lt 2 -or (-not $t.Contains('.') -and -not $t.Contains(','))) { continue }
+            if (-not $decimal.IsMatch($t) -or $t -match '^\d{4}\.\d{1,2}\.\d{1,2}$') { continue }
+            $dot = $t.LastIndexOf('.')
+            $comma = $t.LastIndexOf(',')
+            if ($comma -lt 0 -and $dot -ne $t.IndexOf('.')) { $commaDec++ }
+            elseif ($dot -lt 0 -and $comma -ne $t.IndexOf(',')) { $dotDec++ }
+            elseif ($comma -gt $dot) { $commaDec++ }
+            else { $dotDec++ }
+            if (($dotDec + $commaDec) -ge 300) { break }
         }
+        if (($dotDec + $commaDec) -ge 300 -or ($r -ge 299 -and ($dotDec + $commaDec) -gt 0)) { break }
     }
     if ($commaDec -gt $dotDec) { return [System.Globalization.CultureInfo]::GetCultureInfo('de-DE') }
     return $script:Inv
@@ -472,13 +470,14 @@ $script:RxTimePatterns = @(
     # 2026年12月1日 9:00 / 2026年12月1日 9時00分
     [regex]::new('^(?<y>\d{4})年\s*(?<mo>\d{1,2})月\s*(?<d>\d{1,2})日\s*(?:\([^)]*\)\s*)?(?:(?<h>\d{1,2})(?::|時)\s*(?<mi>\d{1,2})分?(?:(?::)?(?<s>\d{1,2})秒?)?)?' + $zone + '$', $rxOpt)
 )
-$script:RxOffset = [regex]::new('(?<sign>[+-])(?<oh>\d{1,2}):?(?<om>\d{2})?', $rxOpt)
+$script:RxOffset = [regex]::new('(?<sign>[+-])(?<oh>\d{1,2})(?::?(?<om>\d{2}))?$', $rxOpt)
 $script:RxEpoch = [regex]::new('^(?<sec>\d{10})(?:\.\d+)?$|^(?<ms>\d{13})$', $rxOpt)
 
 # 解析状況 (ファイルごとにリセット)
 $script:SeenZoned = $false
 $script:SeenNaive = $false
-$script:LastHadZone = $false
+# TryParse 単体では時刻だけの文字列に実行日を補う。年から始まる完全な日時に限定する。
+$script:RxFastTime = [regex]::new('^\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:[T ]\d{1,2}:\d{2}(?::\d{2}(?:\.\d{1,7})?)?)?(?<zone>Z|[+-]\d{2}:?\d{2})?$', $rxOpt)
 
 # 時刻を表示用タイムゾーンに変換
 function Convert-ToDisplayTime {
@@ -525,6 +524,7 @@ function ConvertTo-CwDateTime {
             if ($g['h'].Success) { $h = [int]$g['h'].Value; $mi = [int]$g['mi'].Value }
             if ($g['s'].Success) { $s = [int]$g['s'].Value }
             if ($g['ap'].Success) {
+                if ($h -lt 1 -or $h -gt 12) { return $null }
                 if ($h -eq 12) { $h = 0 }
                 if ($g['ap'].Value.ToUpperInvariant() -eq 'PM') { $h += 12 }
             }
@@ -552,95 +552,54 @@ function ConvertTo-CwDateTime {
             $om = $script:RxOffset.Match($g['z'].Value)
             if ($om.Success) {
                 $offset = [int]$om.Groups['oh'].Value * 60
-                if ($om.Groups['om'].Success) { $offset += [int]$om.Groups['om'].Value }
+                $minutes = [int]$om.Groups['om'].Value
+                $offset += $minutes
+                if ($minutes -ge 60 -or $offset -gt 840) { return $null }
                 if ($om.Groups['sign'].Value -eq '-') { $offset = -$offset }
             }
         }
-        $script:LastHadZone = $hasZone
         return (Convert-ToDisplayTime -ClockTime $dt -HasZone $hasZone -OffsetMinutes $offset)
     }
     return $null
 }
 
-# .NET の TryParse による高速解析 (書式の確認済みの列でのみ使用)。解析できなければ $null
-function ConvertTo-CwDateTimeFast {
-    param([string]$Text, [bool]$Zoned)
-    $s = $Text.Trim()
-    if ($s.Length -eq 0) { return $null }
-    $last = $s[$s.Length - 1]
-    $looksZoned = ($last -eq 'Z' -or $last -eq 'z' -or $s.LastIndexOf('+') -gt 9 -or $s.LastIndexOf('-') -gt 9)
-    if ($Zoned) {
-        if (-not $looksZoned) { return $null }
-        $dto = [System.DateTimeOffset]::MinValue
-        if (-not [System.DateTimeOffset]::TryParse($s, $script:Inv, [System.Globalization.DateTimeStyles]::AllowWhiteSpaces, [ref]$dto)) { return $null }
-        if ($TimeZone -eq 'Local') { return [datetime]::SpecifyKind([System.TimeZoneInfo]::ConvertTimeFromUtc($dto.UtcDateTime, [System.TimeZoneInfo]::Local), [System.DateTimeKind]::Unspecified) }
-        if ($TimeZone -eq 'UTC') { return [datetime]::SpecifyKind($dto.UtcDateTime, [System.DateTimeKind]::Unspecified) }
-        return $dto.DateTime
-    }
-    if ($looksZoned) { return $null }
-    $dt = [datetime]::MinValue
-    if (-not [datetime]::TryParse($s, $script:Inv, [System.Globalization.DateTimeStyles]::AllowWhiteSpaces, [ref]$dt)) { return $null }
-    $dt = [datetime]::SpecifyKind($dt, [System.DateTimeKind]::Unspecified)
-    if ($AssumeUtc -and $TimeZone -eq 'Local') {
-        return [datetime]::SpecifyKind([System.TimeZoneInfo]::ConvertTimeFromUtc([datetime]::SpecifyKind($dt, [System.DateTimeKind]::Utc), [System.TimeZoneInfo]::Local), [System.DateTimeKind]::Unspecified)
-    }
-    return $dt
-}
-
-# 時刻文字列をまとめて解析する (戻り値: object[]。解析できない要素は $null)。
-# 先頭の数件は厳密な正規表現で解析し、.NET の TryParse と結果が一致した場合のみ以降を TryParse で高速に解析する
+# ISO 形式などは一括で高速解析し、それ以外は個別の書式に従う。
 function ConvertTo-CwDateTimeBulk {
     param([System.Collections.Generic.List[string]]$Texts, [bool]$Epoch)
-    $n = $Texts.Count
-    $result = New-Object 'object[]' $n
-    $mode = 0          # 0 = 判定中 / 1 = 高速 (タイムゾーン付き) / 2 = 高速 (タイムゾーンなし) / 3 = 常に正規表現
-    $agree = 0
+    $result = [object[]]::new($Texts.Count)
     $inv = $script:Inv
     $styles = [System.Globalization.DateTimeStyles]::AllowWhiteSpaces
     $local = [System.TimeZoneInfo]::Local
     $unspec = [System.DateTimeKind]::Unspecified
-    for ($i = 0; $i -lt $n; $i++) {
+    for ($i = 0; $i -lt $Texts.Count; $i++) {
         $s = $Texts[$i]
         if ([string]::IsNullOrWhiteSpace($s)) { continue }
         if ($Epoch) { $result[$i] = ConvertFrom-CwEpoch $s; continue }
-        $t = $null
-        if ($mode -eq 1 -or $mode -eq 2) {
-            # ループ内はインライン化 (関数呼び出しのコストを避ける)
-            $s2 = $s.Trim()
-            $last = $s2[$s2.Length - 1]
-            $looksZoned = ($last -eq 'Z' -or $last -eq 'z' -or $s2.LastIndexOf('+') -gt 9 -or $s2.LastIndexOf('-') -gt 9)
-            if ($mode -eq 1 -and $looksZoned) {
+        $m = $script:RxFastTime.Match($s)
+        if ($m.Success) {
+            if ($m.Groups['zone'].Success) {
                 $dto = [System.DateTimeOffset]::MinValue
-                if ([System.DateTimeOffset]::TryParse($s2, $inv, $styles, [ref]$dto)) {
-                    if ($TimeZone -eq 'Local') { $t = [datetime]::SpecifyKind([System.TimeZoneInfo]::ConvertTimeFromUtc($dto.UtcDateTime, $local), $unspec) }
-                    elseif ($TimeZone -eq 'UTC') { $t = [datetime]::SpecifyKind($dto.UtcDateTime, $unspec) }
-                    else { $t = $dto.DateTime }
+                if ([System.DateTimeOffset]::TryParse($s, $inv, $styles, [ref]$dto) -and $dto.Year -ge 1971 -and $dto.Year -le 2200) {
+                    $script:SeenZoned = $true
+                    if ($TimeZone -eq 'Local') { $result[$i] = [datetime]::SpecifyKind([System.TimeZoneInfo]::ConvertTimeFromUtc($dto.UtcDateTime, $local), $unspec) }
+                    elseif ($TimeZone -eq 'UTC') { $result[$i] = [datetime]::SpecifyKind($dto.UtcDateTime, $unspec) }
+                    else { $result[$i] = $dto.DateTime }
+                    continue
                 }
             }
-            elseif ($mode -eq 2 -and -not $looksZoned) {
+            else {
                 $dt = [datetime]::MinValue
-                if ([datetime]::TryParse($s2, $inv, $styles, [ref]$dt)) {
-                    $t = [datetime]::SpecifyKind($dt, $unspec)
+                if ([datetime]::TryParse($s, $inv, $styles, [ref]$dt) -and $dt.Year -ge 1971 -and $dt.Year -le 2200) {
+                    $script:SeenNaive = $true
                     if ($AssumeUtc -and $TimeZone -eq 'Local') {
-                        $t = [datetime]::SpecifyKind([System.TimeZoneInfo]::ConvertTimeFromUtc([datetime]::SpecifyKind($t, [System.DateTimeKind]::Utc), $local), $unspec)
+                        $dt = [datetime]::SpecifyKind([System.TimeZoneInfo]::ConvertTimeFromUtc([datetime]::SpecifyKind($dt, [System.DateTimeKind]::Utc), $local), $unspec)
                     }
+                    $result[$i] = $dt
+                    continue
                 }
             }
         }
-        if ($null -eq $t) {
-            $t = ConvertTo-CwDateTime $s
-            if ($null -ne $t -and $mode -eq 0) {
-                $ft = ConvertTo-CwDateTimeFast -Text $s -Zoned $script:LastHadZone
-                if ($null -ne $ft -and $ft -eq $t) {
-                    $agree++
-                    if ($agree -ge 3) { if ($script:LastHadZone) { $mode = 1 } else { $mode = 2 } }
-                }
-                else {
-                    $mode = 3
-                }
-            }
-        }
-        $result[$i] = $t
+        $result[$i] = ConvertTo-CwDateTime $s
     }
     return , $result
 }
@@ -663,27 +622,11 @@ function ConvertFrom-CwEpoch {
     }
 }
 
-$script:NumStyles = [System.Globalization.NumberStyles]'Float, AllowThousands'
-$script:NumCulture = $script:Inv
-
-# 文字列 → 数値 (空欄・非数値は $null)
-function ConvertTo-CwNumber {
-    param([string]$Text)
-    if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
-    $t = $Text.Trim()
-    if ($t.EndsWith('%')) { $t = $t.Substring(0, $t.Length - 1).TrimEnd() }
-    $v = 0.0
-    if ([double]::TryParse($t, $script:NumStyles, $script:NumCulture, [ref]$v)) {
-        if ([double]::IsNaN($v) -or [double]::IsInfinity($v)) { return $null }
-        return $v
-    }
-    return $null
-}
-
 # =====================================================================================
 #  CSV → データセット (系列の集合) への変換
 # =====================================================================================
 
+$script:RxMissingValue = [regex]::new('^(?:-|N/?A|NaN|null|#N/A)$', $rxOpt)
 $script:RxUnitHeader = [regex]::new('^(unit|units|単位)$', $rxOpt)
 $script:RxUnitValue = [regex]::new('^(seconds|microseconds|milliseconds|bytes|kilobytes|megabytes|gigabytes|terabytes|bits|kilobits|megabits|gigabits|terabits|percent|count|none|(bytes|kilobytes|megabytes|gigabytes|terabytes|bits|kilobits|megabits|gigabits|terabits|count)/second)$', $rxOpt)
 
@@ -694,9 +637,10 @@ function Get-Cell {
 }
 
 function New-SeriesBuilder {
-    param([string]$Label)
+    param([string]$Label, [string]$Unit)
     return [pscustomobject]@{
         Label  = $Label
+        Unit   = $Unit
         Times  = New-Object 'System.Collections.Generic.List[datetime]'
         Values = New-Object 'System.Collections.Generic.List[double]'
     }
@@ -754,6 +698,7 @@ function Complete-Series {
     }
     return [pscustomobject]@{
         Label      = $Builder.Label
+        Unit       = $Builder.Unit
         Times      = $times
         Values     = $values
         Count      = $n
@@ -787,18 +732,18 @@ function Get-CwPeriodSeconds {
         if ($freq.ContainsKey($d)) { $freq[$d]++ } else { $freq[$d] = 1 }
     }
     if ($cnt -eq 0) { return 0.0 }
+    # 間隔の種類だけを並べ、累積件数で下側の中央値を求める。
+    if ($freq.Count -eq 1) { return [double]@($freq.Keys)[0] }
+    $keys = [long[]]@($freq.Keys)
+    [Array]::Sort($keys)
     $repeatedMin = [long]0
-    foreach ($key in @($freq.Keys)) {
-        if ($freq[$key] -ge 2 -and ($repeatedMin -eq 0 -or $key -lt $repeatedMin)) { $repeatedMin = $key }
+    $median = [long]0
+    $total = 0
+    foreach ($key in $keys) {
+        if ($freq[$key] -ge 2 -and $repeatedMin -eq 0) { $repeatedMin = $key }
+        $total += $freq[$key]
+        if ($median -eq 0 -and $total * 2 -ge $cnt) { $median = $key }
     }
-    $arr = New-Object 'long[]' $cnt
-    $i = 0
-    foreach ($key in @($freq.Keys)) {
-        $n = $freq[$key]
-        for ($k = 0; $k -lt $n; $k++) { $arr[$i] = $key; $i++ }
-    }
-    [Array]::Sort($arr)
-    $median = $arr[[int][Math]::Floor(($cnt - 1) / 2)]
     if ($repeatedMin -eq 0 -or ($repeatedMin * 10) -lt $median) { return [double]$median }
     return [double]$repeatedMin
 }
@@ -811,6 +756,10 @@ function Get-LocalOffsetText {
 }
 
 function Get-TimeZoneLabel {
+    if ($script:SeenZoned -and $script:SeenNaive -and -not $AssumeUtc -and $TimeZone -ne 'AsIs') {
+        Write-Warn ('{0}: タイムゾーンの有無が混在しています。情報のない時刻は変換していません。' -f $script:CurrentFileName)
+        return ($TimeZone + ' (タイムゾーン情報なしの行は変換なし)')
+    }
     if ($script:SeenZoned -or ($AssumeUtc -and $script:SeenNaive)) {
         switch ($TimeZone) {
             'Local' { return ((Get-LocalOffsetText) + ' (PC のローカル時刻)') }
@@ -829,7 +778,8 @@ function Read-CwCsv {
     if ([string]::IsNullOrWhiteSpace($text)) { throw 'ファイルが空です。' }
     $delim = Get-CsvDelimiter -Text $text
     $rows = ConvertFrom-CsvTextRows -Text $text -Delimiter $delim
-    $script:NumCulture = Get-CwNumberCulture -Rows $rows
+    $cult = Get-CwNumberCulture -Rows $rows
+    $style = [System.Globalization.NumberStyles]'Float, AllowThousands'
     if ($rows.Count -lt 2) { throw 'データ行がありません (2 行未満)。' }
 
     $maxCols = 0
@@ -861,25 +811,50 @@ function Read-CwCsv {
     for ($r = 0; $r -lt $hRows; $r++) { if ($hScore[$r] -gt $hBest) { $hBest = $hScore[$r]; $bestRow = $r } }
 
     $useEpoch = $false
-    if ($hBest -ge 2 -and $hBest -gt $vBest) {
+    $labelHeader = '^(?:label|ラベル|系列名?|metric(?:name)?|メトリクス名?|id|name|名前)$'
+    $timeHeader = '^(?:timestamp|time|datetime|epoch|日時|時刻)(?:\s*\(.*\))?$'
+    # 横方向の時刻が 1 件だけなら、先頭列の見出しでも向きを確認する。
+    $singleHeader = ($hBest -eq 1 -and $vBest -eq 1 -and $bestRow -lt $rows.Count - 1 -and
+        ($rows[$bestRow][0] -match $labelHeader -or $rows[$bestRow][0] -eq ''))
+    if (($hBest -ge 2 -and $hBest -gt $vBest) -or $singleHeader) {
         $orientation = 'Horizontal'
     }
     elseif ($vBest -ge 1) {
         $orientation = 'Vertical'
     }
     else {
-        # 日時文字列が無い場合はエポック秒 / ミリ秒の列を探す
+        # 大きなメトリクス値もエポック秒に見えるため、明示された時刻列を優先する。
+        $useEpoch = $true
+        $epochHeader = $false
         $eBest = 0
         for ($c = 0; $c -lt $scanCols; $c++) {
             $cnt = 0
+            $named = $false
             for ($r = 0; $r -lt $sampleRows; $r++) {
-                if ($null -ne (ConvertFrom-CwEpoch (Get-Cell $rows[$r] $c))) { $cnt++ }
+                if ($c -ge $rows[$r].Length) { continue }
+                $cell = $rows[$r][$c]
+                if ($cnt -eq 0 -and $cell -match $timeHeader) { $named = $true }
+                if ($script:RxEpoch.IsMatch($cell) -and $null -ne (ConvertFrom-CwEpoch $cell)) { $cnt++ }
             }
+            if ($named -and $cnt -gt 0) { $epochHeader = $true; $bestCol = $c; break }
             if ($cnt -gt $eBest) { $eBest = $cnt; $bestCol = $c }
         }
-        if ($eBest -ge 2 -and $eBest -ge [Math]::Floor(($sampleRows - 1) * 0.5)) {
+        if (-not $epochHeader) {
+            for ($r = 0; $r -lt $hRows -and $r -lt $rows.Count - 1; $r++) {
+                $row = $rows[$r]
+                if ($row[0] -notmatch $labelHeader -and $row[0] -ne '') { continue }
+                for ($c = 1; $c -lt $row.Length; $c++) {
+                    if ($script:RxEpoch.IsMatch($row[$c]) -and $null -ne (ConvertFrom-CwEpoch $row[$c])) {
+                        $bestRow = $r
+                        break
+                    }
+                }
+                if ($bestRow -ge 0) { break }
+            }
+        }
+        if ($bestRow -ge 0) { $orientation = 'Horizontal' }
+        elseif ($epochHeader -or ($eBest -ge 2 -and $eBest -ge [Math]::Floor(($sampleRows - 1) * 0.5))) {
             $orientation = 'Vertical'
-            $useEpoch = $true
         }
         else {
             throw '時刻の列 (または見出し行) を検出できませんでした。CloudWatch からダウンロードした CSV か確認してください。'
@@ -893,6 +868,8 @@ function Read-CwCsv {
     $builders = New-Object 'System.Collections.Generic.List[object]'
     $unit = $null
     $skippedRows = 0
+    $invalidValues = 0
+    $axisTimes = $null
     $layoutText = ''
 
     if ($orientation -eq 'Vertical') {
@@ -914,13 +891,24 @@ function Read-CwCsv {
             $dataIdx.Add($r)
             $dataTimes.Add($t)
         }
+        if ($firstData -lt 0) { throw '有効な時刻の行がありません。' }
         $headerIdx = $firstData - 1
+        # 見出し直後の不正な日時を、その次のデータ行の見出しにしない。
+        for ($r = $headerIdx; $r -ge 0; $r--) {
+            if ($cells[$r] -match $timeHeader) {
+                $skippedRows += $headerIdx - $r
+                $headerIdx = $r
+                break
+            }
+        }
         if ($headerIdx -ge 0) { $header = $rows[$headerIdx] } else { $header = [string[]]@() }
         for ($r = 0; $r -lt $headerIdx; $r++) { $meta.Add((($rows[$r] | Where-Object { $_ -ne '' }) -join ' ')) }
 
         # 列の種類を判定 (数値列 / ラベル列 / 単位列)
         $numCount = New-Object 'int[]' $maxCols
         $txtCount = New-Object 'int[]' $maxCols
+        $seenZoned = $script:SeenZoned
+        $seenNaive = $script:SeenNaive
         $timeCount = New-Object 'int[]' $maxCols
         $distinct = @{}
         $sampleN = [Math]::Min($dataIdx.Count, 500)
@@ -929,21 +917,26 @@ function Read-CwCsv {
             for ($c = 0; $c -lt $row.Length; $c++) {
                 if ($c -eq $tc) { continue }
                 $s = $row[$c]
-                if ($s.Length -eq 0) { continue }
-                if ($null -ne (ConvertTo-CwNumber $s)) { $numCount[$c]++; continue }
+                if ($s.Length -eq 0 -or $script:RxMissingValue.IsMatch($s)) { continue }
+                # 多系列ではここだけで数万回に達するため、数値の判定はループ内で行う。
+                $number = $s
+                if ($s.EndsWith('%')) { $number = $s.Substring(0, $s.Length - 1).TrimEnd() }
+                $v = 0.0
+                if ([double]::TryParse($number, $style, $cult, [ref]$v) -and -not [double]::IsNaN($v) -and -not [double]::IsInfinity($v)) {
+                    $numCount[$c]++
+                    continue
+                }
                 $txtCount[$c]++
                 if ($null -ne (ConvertTo-CwDateTime $s)) { $timeCount[$c]++ }
                 if (-not $distinct.ContainsKey($c)) { $distinct[$c] = New-Object 'System.Collections.Generic.HashSet[string]' }
                 [void]$distinct[$c].Add($s)
             }
         }
-        $script:SeenZoned = $false; $script:SeenNaive = $false
-        # 時刻列の再解析でフラグを正しく立て直す
-        if ($dataIdx.Count -gt 0) {
-            $cell = Get-Cell $rows[$dataIdx[0]] $tc
-            if ($useEpoch) { [void](ConvertFrom-CwEpoch $cell) } else { [void](ConvertTo-CwDateTime $cell) }
-        }
+        # 判定用の他の列が時刻の表示に影響しないよう、時刻列全体の状態を復元する。
+        $script:SeenZoned = $seenZoned
+        $script:SeenNaive = $seenNaive
 
+        $unitCol = -1
         $numCols = New-Object 'System.Collections.Generic.List[int]'
         $labelCols = New-Object 'System.Collections.Generic.List[int]'
         for ($c = 0; $c -lt $maxCols; $c++) {
@@ -951,7 +944,12 @@ function Read-CwCsv {
             $hName = (Get-Cell $header $c).Trim()
             $n = $numCount[$c]; $x = $txtCount[$c]
             if ($script:RxUnitHeader.IsMatch($hName)) {
-                if ($x -gt 0 -and $distinct.ContainsKey($c)) { $unit = @($distinct[$c])[0] }
+                $unitCol = $c
+                continue
+            }
+            # Label が数値や単位名の場合も、値の列とは区別する。
+            if ($hName -match $labelHeader -and ($x -gt 0 -or ($maxCols -ge 3 -and $header -match '^(?:value|値)$'))) {
+                $labelCols.Add($c)
                 continue
             }
             if ($n -eq 0 -and $x -eq 0) {
@@ -959,59 +957,93 @@ function Read-CwCsv {
                 if ($hName.Length -gt 0) { $numCols.Add($c) }
                 continue
             }
-            if ($n -ge $x) { $numCols.Add($c); continue }
+            if ($n -ge $x -or ($n -gt 0 -and $hName -match '^(?:value|値)$')) { $numCols.Add($c); continue }
             if ($timeCount[$c] -ge $x * 0.8) { continue }   # 2 つ目の時刻列 (終了時刻など) は無視
             if ($distinct[$c].Count -eq 1 -and $script:RxUnitValue.IsMatch(@($distinct[$c])[0])) {
-                $unit = @($distinct[$c])[0]
+                $unitCol = $c
                 continue
             }
             $labelCols.Add($c)
         }
         if ($numCols.Count -eq 0) { throw '数値の列が見つかりませんでした。' }
 
-        if ($labelCols.Count -gt 0) {
+        $mixedUnits = $false
+        if ($unitCol -ge 0) {
+            foreach ($index in $dataIdx) {
+                $row = $rows[$index]
+                if ($unitCol -ge $row.Length -or $row[$unitCol].Length -eq 0) { continue }
+                if ($null -eq $unit) { $unit = $row[$unitCol] }
+                elseif ($unit -cne $row[$unitCol]) { $mixedUnits = $true; $unit = $null; break }
+            }
+        }
+
+        if ($labelCols.Count -gt 0 -or $mixedUnits) {
             # ---- 縦持ち形式 (時刻, ラベル, 値) ----
             $layoutText = '縦持ち形式 (時刻・ラベル・値)'
-            $keyCols = New-Object 'System.Collections.Generic.List[int]'
-            foreach ($c in $labelCols) { if ($distinct[$c].Count -gt 1) { $keyCols.Add($c) } }
-            if ($keyCols.Count -eq 0) { foreach ($c in $labelCols) { $keyCols.Add($c) } }
-            $map = @{}
+            # 先頭 500 行で同じ値でも、後半に別のディメンションが現れる場合がある。
+            $keyCols = [System.Collections.Generic.List[int]]::new()
+            foreach ($c in $labelCols) {
+                $first = Get-Cell $rows[$dataIdx[0]] $c
+                foreach ($index in $dataIdx) {
+                    $row = $rows[$index]
+                    if ($c -ge $row.Length) { $candidate = '' } else { $candidate = $row[$c] }
+                    if ($candidate -cne $first) { $keyCols.Add($c); break }
+                }
+            }
+            if ($keyCols.Count -eq 0) { $keyCols.AddRange($labelCols) }
+            if ($mixedUnits) { $keyCols.Add($unitCol) }
+
+            # キーと表示名を分離する。大文字小文字や空欄の位置、同名の値列も区別する。
+            $map = [System.Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+            $parts = [string[]]::new($keyCols.Count)
             for ($i = 0; $i -lt $dataIdx.Count; $i++) {
                 $row = $rows[$dataIdx[$i]]
-                $parts = New-Object 'System.Collections.Generic.List[string]'
-                foreach ($c in $keyCols) { $s = Get-Cell $row $c; if ($s.Length -gt 0) { $parts.Add($s) } }
-                $key = $parts -join ' '
+                for ($k = 0; $k -lt $keyCols.Count; $k++) {
+                    $c = $keyCols[$k]
+                    if ($c -lt $row.Length) { $parts[$k] = $row[$c] } else { $parts[$k] = '' }
+                }
+                $key = $parts -join [char]0
                 foreach ($nc in $numCols) {
-                    $s = Get-Cell $row $nc
+                    if ($nc -ge $row.Length) { continue }
+                    $s = $row[$nc]
                     if ($s.Length -eq 0) { continue }
-                    $v = ConvertTo-CwNumber $s
-                    if ($null -eq $v) { continue }
-                    $label = $key
-                    if ($numCols.Count -gt 1) {
-                        $hn = (Get-Cell $header $nc).Trim()
-                        if ($hn.Length -eq 0) { $hn = '値' + ($numCols.IndexOf($nc) + 1) }
-                        $label = ($key + ' ' + $hn).Trim()
+                    if ($s.EndsWith('%')) { $s = $s.Substring(0, $s.Length - 1).TrimEnd() }
+                    $v = 0.0
+                    if (-not [double]::TryParse($s, $style, $cult, [ref]$v) -or [double]::IsNaN($v) -or [double]::IsInfinity($v)) {
+                        if (-not $script:RxMissingValue.IsMatch($s)) { $invalidValues++ }
+                        continue
                     }
-                    if ($label.Length -eq 0) { $label = '値' }
-                    if (-not $map.ContainsKey($label)) {
-                        $map[$label] = New-SeriesBuilder -Label $label
-                        $builders.Add($map[$label])
+                    $id = [string]$nc + ':' + $key
+                    $b = $null
+                    if (-not $map.TryGetValue($id, [ref]$b)) {
+                        $label = ($parts -join ' ').Trim()
+                        if ($numCols.Count -gt 1 -or $labelCols.Count -eq 0) {
+                            $hn = (Get-Cell $header $nc).Trim()
+                            if ($hn.Length -eq 0) { $hn = '値' + ($numCols.IndexOf($nc) + 1) }
+                            $label = ($label + ' ' + $hn).Trim()
+                        }
+                        if ($label.Length -eq 0) { $label = '値' }
+                        $seriesUnit = $unit
+                        if ($mixedUnits) { $seriesUnit = $parts[-1] }
+                        $b = New-SeriesBuilder -Label $label -Unit $seriesUnit
+                        $map.Add($id, $b)
+                        $builders.Add($b)
                     }
-                    $map[$label].Times.Add($dataTimes[$i])
-                    $map[$label].Values.Add([double]$v)
+                    $b.Times.Add($dataTimes[$i])
+                    $b.Values.Add($v)
                 }
             }
         }
         else {
             # ---- 時刻 + 系列ごとの列 (横持ち) ----
             $layoutText = '時刻が縦方向 (1 行 = 1 時刻、1 列 = 1 系列)'
+            $axisTimes = $dataTimes
             $no = 0
             foreach ($nc in $numCols) {
                 $no++
                 $label = (Get-Cell $header $nc).Trim()
                 if ($label.Length -eq 0) { $label = '系列' + $no }
-                $b = New-SeriesBuilder -Label $label
-                $style = $script:NumStyles; $cult = $script:NumCulture
+                $b = New-SeriesBuilder -Label $label -Unit $unit
                 for ($i = 0; $i -lt $dataIdx.Count; $i++) {
                     $row = $rows[$dataIdx[$i]]
                     if ($nc -ge $row.Length) { continue }
@@ -1023,6 +1055,7 @@ function Read-CwCsv {
                         $b.Times.Add($dataTimes[$i])
                         $b.Values.Add($v)
                     }
+                    elseif (-not $script:RxMissingValue.IsMatch($s)) { $invalidValues++ }
                 }
                 $builders.Add($b)
             }
@@ -1037,11 +1070,12 @@ function Read-CwCsv {
         $colTimes = New-Object 'System.Collections.Generic.List[datetime]'
         $hdrCells = New-Object 'System.Collections.Generic.List[string]' ($hdr.Length)
         foreach ($h in $hdr) { $hdrCells.Add($h) }
-        $parsedHdr = ConvertTo-CwDateTimeBulk -Texts $hdrCells -Epoch $false
+        $parsedHdr = ConvertTo-CwDateTimeBulk -Texts $hdrCells -Epoch $useEpoch
         for ($c = 0; $c -lt $hdr.Length; $c++) {
             $t = $parsedHdr[$c]
             if ($null -ne $t) { $timeCols.Add($c); $colTimes.Add($t) }
         }
+        $axisTimes = $colTimes
         $firstTimeCol = $timeCols[0]
         $labelIdx = New-Object 'System.Collections.Generic.List[int]'
         $unitIdx = -1
@@ -1049,19 +1083,19 @@ function Read-CwCsv {
             if ($script:RxUnitHeader.IsMatch($hdr[$c].Trim())) { $unitIdx = $c } else { $labelIdx.Add($c) }
         }
         for ($r = 0; $r -lt $hr; $r++) { $meta.Add((($rows[$r] | Where-Object { $_ -ne '' }) -join ' ')) }
-        $style = $script:NumStyles; $cult = $script:NumCulture
         for ($r = $hr + 1; $r -lt $rows.Count; $r++) {
             $row = $rows[$r]
             $parts = New-Object 'System.Collections.Generic.List[string]'
             foreach ($c in $labelIdx) { $s = Get-Cell $row $c; if ($s.Length -gt 0) { $parts.Add($s) } }
             $label = ($parts -join ' ').Trim()
-            if ($unitIdx -ge 0 -and $null -eq $unit) { $u = Get-Cell $row $unitIdx; if ($u.Length -gt 0) { $unit = $u } }
+            $seriesUnit = ''
+            if ($unitIdx -ge 0) { $seriesUnit = Get-Cell $row $unitIdx }
             if ($script:RxUnitHeader.IsMatch($label)) {
                 # 単位だけの行
                 if ($null -eq $unit) { $unit = Get-Cell $row $firstTimeCol }
                 continue
             }
-            $b = New-SeriesBuilder -Label $label
+            $b = New-SeriesBuilder -Label $label -Unit $seriesUnit
             for ($k = 0; $k -lt $timeCols.Count; $k++) {
                 $c = $timeCols[$k]
                 if ($c -ge $row.Length) { continue }
@@ -1073,6 +1107,7 @@ function Read-CwCsv {
                     $b.Times.Add($colTimes[$k])
                     $b.Values.Add($v)
                 }
+                elseif (-not $script:RxMissingValue.IsMatch($s)) { $invalidValues++ }
             }
             if ($label.Length -eq 0) {
                 if ($b.Times.Count -eq 0) { continue }
@@ -1080,12 +1115,21 @@ function Read-CwCsv {
             }
             $builders.Add($b)
         }
-        # 時刻のタイムゾーン判定フラグを立て直す
-        $script:SeenZoned = $false; $script:SeenNaive = $false
-        [void](ConvertTo-CwDateTime $hdr[$firstTimeCol])
     }
 
+    # 複数単位のグラフに最初の系列の単位を付けると、他の系列の意味が変わってしまう。
+    $units = [System.Collections.Generic.HashSet[string]]::new()
+    foreach ($b in $builders) {
+        if (-not $b.Unit -and $unit) { $b.Unit = $unit }
+        [void]$units.Add($b.Unit)
+    }
+    if ($units.Count -eq 1) { $unit = $builders[0].Unit }
+    if ($units.Count -gt 1) {
+        $unit = $null
+        Write-Warn ('{0}: 単位が混在するため Y 軸の単位を省略しました。系列ごとの単位は一覧で確認できます。' -f $File.Name)
+    }
     if ($builders.Count -eq 0) { throw '系列が見つかりませんでした。' }
+    if ($invalidValues -gt 0) { Write-Warn ('{0}: 数値として解析できない値を {1} 件スキップしました。' -f $File.Name, $invalidValues) }
     if ($skippedRows -gt 0) { Write-Warn ('{0}: 時刻を解析できない行を {1} 行スキップしました。' -f $File.Name, $skippedRows) }
 
     # 系列の確定
@@ -1094,6 +1138,15 @@ function Read-CwCsv {
     foreach ($b in $builders) { $series.Add((Complete-Series -Builder $b -DuplicateCount ([ref]$dup))) }
     if ($dup -gt 0) { Write-Warn ('{0}: 同じ時刻のデータが {1} 件重複していたため、後の値を採用しました。' -f $File.Name, $dup) }
 
+    # 単一系列では、値が空欄の時刻も間隔の根拠になる。複数系列は期間が異なり得る。
+    if ($series.Count -eq 1 -and $null -ne $axisTimes -and $axisTimes.Count -gt $series[0].Count) {
+        $allTimes = $axisTimes.ToArray()
+        [Array]::Sort($allTimes)
+        $interval = Get-CwPeriodSeconds -Times $allTimes
+        if ($interval -gt 0 -and ($series[0].Period -eq 0 -or $interval -lt $series[0].Period)) {
+            $series[0].Period = $interval
+        }
+    }
     $withData = @($series | Where-Object { $_.Count -gt 0 })
     if ($withData.Count -eq 0) { throw '数値データがありません。' }
     foreach ($s in $series) { if ($s.Count -eq 0) { Write-Warn ('{0}: 系列「{1}」にはデータがありません。' -f $File.Name, $s.Label) } }
@@ -1164,6 +1217,7 @@ function Get-RoundedScaleValue {
     if ($Step -le 0 -or [double]::IsNaN($Step) -or [double]::IsInfinity($Step)) { return $Value }
     $log = [Math]::Log10($Step)
     if ([double]::IsNaN($log) -or [double]::IsInfinity($log)) { return $Value }
+    if ($log -lt -15) { return $Value }
     $dec = [int][Math]::Max(0.0, [Math]::Min(15.0, 3.0 - [Math]::Floor($log + 1e-12)))
     return [Math]::Round($Value, $dec, [System.MidpointRounding]::AwayFromZero)
 }
@@ -1209,8 +1263,8 @@ function Get-ValueAxisSpec {
         if ($Max -le $Min) { $Max = $Min + $step }
         $prestep = $step
     }
-    $Min = Get-RoundedScaleValue -Value $Min -Step $step
-    $Max = Get-RoundedScaleValue -Value $Max -Step $step
+    if (-not $fixMin) { $Min = Get-RoundedScaleValue -Value $Min -Step $step }
+    if (-not $fixMax) { $Max = Get-RoundedScaleValue -Value $Max -Step $step }
     $step = Get-RoundedScaleValue -Value $step -Step $step
     if ($step -le 0 -or [double]::IsNaN($step) -or [double]::IsInfinity($step)) {
         $step = [Math]::Max(1.0, [Math]::Abs($Max - $Min))
@@ -1298,7 +1352,7 @@ function Get-ValueNumberFormat {
 
 # Y 軸は正負とも同じ単位 (k / M / G / T) にそろえる。条件付き書式は負の目盛に効かない
 function Get-AxisNumberFormat {
-    param([double]$Min, [double]$Max)
+    param([double]$Min, [double]$Max, [double]$Step)
     $maxAbs = [Math]::Max([Math]::Abs($Min), [Math]::Abs($Max))
     $commas = $null
     $suffix = $null
@@ -1307,11 +1361,26 @@ function Get-AxisNumberFormat {
     elseif ($maxAbs -ge 1e9) { $commas = ',,,'; $suffix = 'G' }
     elseif ($maxAbs -ge 1e6) { $commas = ',,'; $suffix = 'M' }
     elseif ($maxAbs -ge 1e3) { $commas = ','; $suffix = 'k' }
-    elseif ($maxAbs -ge 1) { return '0.##' }
-    elseif ($maxAbs -ge 0.01) { return '0.0###' }
-    elseif ($maxAbs -gt 0) { return '0.00E+00' }
-    else { return '0' }
-    return ('0.0#' + $commas + '"' + $suffix + '";-0.0#' + $commas + '"' + $suffix + '";0')
+    # 値が大きく変動幅が小さいときも、隣り合う目盛が同じ表示にならない桁数を確保する。
+    $scale = 1.0
+    if ($commas) { $scale = [Math]::Pow(1000, $commas.Length) }
+    $digits = 2
+    if ($Step -gt 0) {
+        $digits = [int][Math]::Min(14.0, [Math]::Max(2.0, [Math]::Ceiling([Math]::Log10($scale) - [Math]::Log10($Step) - 1e-12)))
+    }
+    if ($commas) {
+        $fmt = '0.0' + ('#' * ($digits - 1)) + $commas + '"' + $suffix + '"'
+        return ($fmt + ';-' + $fmt + ';0')
+    }
+    if ($maxAbs -ge 1) { return ('0.' + ('#' * $digits)) }
+    if ($maxAbs -ge 0.01) { return ('0.0' + ('#' * [Math]::Max(3, $digits - 1))) }
+    if ($maxAbs -gt 0) {
+        if ($Step -gt 0) {
+            $digits = [int][Math]::Min(14.0, [Math]::Max(2.0, [Math]::Ceiling([Math]::Log10($maxAbs) - [Math]::Log10($Step))))
+        }
+        return ('0.' + ('0' * $digits) + 'E+00')
+    }
+    return '0'
 }
 
 # 利用者由来の文字列をセルに書く際、数式・日付として解釈されないよう先頭に ' を付ける
@@ -1368,6 +1437,7 @@ function Write-ChartSeriesData {
     }
     # 2 回目: 抜けの位置に空行を挟みながら X / Y を配列へ書き込み、孤立点 (前後とも抜け) を記録
     $rowsN = $n + $gaps
+    if ($rowsN -gt 1048575) { throw ('系列「{0}」のグラフ用データが欠損行を含めて Excel の行数上限を超えています。' -f $Series.Label) }
     $arr = New-Object 'object[,]' ($rowsN + 1), 2
     $arr[0, 0] = '日時'
     $arr[0, 1] = ConvertTo-CellText $Series.Label
@@ -1532,7 +1602,8 @@ function Add-CwChart {
     $vs = Get-ValueAxisSpec -Min ([double]$minV) -Max ([double]$maxV) -Ticks $ticks
     $ay = $ch.Axes($xl.Value)
     Set-AxisMinMax -Axis $ay -Min ([double]$vs.Min) -Max ([double]$vs.Max)
-    try { $ay.MajorUnit = [double]$vs.Step } catch { }
+    try { $ay.MajorUnit = [double]$vs.Step }
+    catch { Write-Warn ('{0}: Y 軸の目盛間隔を設定できませんでした。{1}' -f $Dataset.File.Name, $_.Exception.Message) }
     $ay.HasMajorGridlines = $true
     $ay.MajorGridlines.Format.Line.Visible = -1
     $ay.MajorGridlines.Format.Line.ForeColor.RGB = [int](ConvertTo-ExcelColor $script:ColorGrid)
@@ -1540,7 +1611,8 @@ function Add-CwChart {
     $ay.HasMinorGridlines = $false
     $ay.MajorTickMark = $xl.TickNone
     $ay.Format.Line.Visible = 0
-    try { $ay.TickLabels.NumberFormat = Get-AxisNumberFormat -Min ([double]$vs.Min) -Max ([double]$vs.Max) } catch { }
+    try { $ay.TickLabels.NumberFormat = Get-AxisNumberFormat -Min $vs.Min -Max $vs.Max -Step $vs.Step }
+    catch { Write-Warn ('{0}: Y 軸の数値書式を設定できませんでした。{1}' -f $Dataset.File.Name, $_.Exception.Message) }
     Set-FontStyle -Font $ay.TickLabels.Font -Size 9 -HexColor $script:ColorText
     $ay.Crosses = $xl.AxisCrossesMinimum
     if ($Dataset.Unit) {
@@ -1674,11 +1746,13 @@ function Add-DataSheet {
     Set-FontStyle -Font $ws.Cells(3, 2).Font -Size 9 -HexColor $script:ColorText
 
     # ---- 時系列データの表 (全系列の時刻を合わせた表。値が無い時刻は空欄) ----
-    $all = New-Object 'System.Collections.Generic.List[datetime]'
-    foreach ($s in $Dataset.Series) { $all.AddRange([datetime[]]$s.Times) }
-    $set = New-Object 'System.Collections.Generic.SortedSet[datetime]' -ArgumentList (, $all)
-    $times = New-Object 'datetime[]' $set.Count
+    # 系列ごとに同じ日時が並ぶことが多いため、全データ点を連結する前に重複を除く。
+    $set = [System.Collections.Generic.HashSet[datetime]]::new()
+    foreach ($s in $Dataset.Series) { $set.UnionWith($s.Times) }
+    $times = [datetime[]]::new($set.Count)
     $set.CopyTo($times)
+    [Array]::Sort($times)
+    if ($nS + 10 -gt 16384) { throw '系列と統計表の列数が Excel の上限を超えています。' }
     if ($times.Length + $headTop -gt 1048576) { throw 'データ行数が Excel の上限を超えています。' }
     $arr = New-Object 'object[,]' ($times.Length + 1), ($nS + 1)
     $arr[0, 0] = '日時'
@@ -1916,50 +1990,59 @@ function Get-DefaultOutputPath {
 #  Excel の起動と後始末
 # =====================================================================================
 
-$script:ExcelPid = $null
-
 function Start-ExcelApplication {
-    $before = @(Get-Process -Name EXCEL -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
     try {
-        $app = New-Object -ComObject Excel.Application
+        return (New-Object -ComObject Excel.Application)
     }
     catch {
-        throw (New-Object System.ApplicationException 'Excel を起動できませんでした。デスクトップ版の Microsoft Excel がインストールされているか確認してください。')
+        $cause = $_.Exception.GetBaseException()
+        $message = 'Excel を起動できませんでした。デスクトップ版 Excel を単独で起動できるか確認してください。 (0x{0:X8}) {1}' -f $cause.HResult, $cause.Message
+        throw [System.ApplicationException]::new($message, $cause)
     }
-    $after = @(Get-Process -Name EXCEL -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
-    $new = @($after | Where-Object { $before -notcontains $_ })
-    if ($new.Count -eq 1) { $script:ExcelPid = $new[0] }
-    return $app
 }
 
 function Stop-ExcelApplication {
     param($App, $Workbook)
-    if ($null -ne $Workbook) { try { $Workbook.Close($false) } catch { } }
+    if ($null -ne $Workbook) {
+        try { $Workbook.Close($false) }
+        catch { Write-Warn ('ブックを閉じられませんでした。{0}' -f $_.Exception.Message) }
+    }
+    # プロセスの増減から PID を推測すると、同時に起動された別の Excel を終了する恐れがある。
     if ($null -ne $App) {
-        try { $App.ScreenUpdating = $true } catch { }
-        try { $App.Quit() } catch { }
+        try { $App.Quit() }
+        catch { Write-Warn ('Excel を終了できませんでした。{0}' -f $_.Exception.Message) }
     }
     foreach ($o in @($Workbook, $App)) {
-        if ($null -ne $o) { try { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($o) } catch { } }
-    }
-    [System.GC]::Collect()
-    [System.GC]::WaitForPendingFinalizers()
-    [System.GC]::Collect()
-    [System.GC]::WaitForPendingFinalizers()
-    # 自分で起動した Excel (/automation) が残っている場合のみ終了させる
-    if ($null -ne $script:ExcelPid) {
-        $proc = Get-Process -Id $script:ExcelPid -ErrorAction SilentlyContinue
-        if ($null -ne $proc) {
-            [void]$proc.WaitForExit(10000)
-            if (-not $proc.HasExited) {
-                $cmd = ''
-                try { $cmd = [string](Get-CimInstance Win32_Process -Filter ('ProcessId={0}' -f $script:ExcelPid)).CommandLine } catch { }
-                if ($cmd -match '/automation|-Embedding') {
-                    Stop-Process -Id $script:ExcelPid -Force -ErrorAction SilentlyContinue
-                }
-            }
+        if ($null -ne $o) {
+            try { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($o) }
+            catch { Write-Warn ('Excel の参照を解放できませんでした。{0}' -f $_.Exception.Message) }
         }
     }
+    [System.GC]::Collect()
+    [System.GC]::WaitForPendingFinalizers()
+    [System.GC]::Collect()
+    [System.GC]::WaitForPendingFinalizers()
+}
+
+# DisplayAlerts が無効の状態で既存のブックを上書きしないよう、保存後に同じフォルダー内で名前を確定する。
+function Publish-ExcelFile {
+    param([string]$SavedPath, [string]$OutputFile)
+    $folder = [IO.Path]::GetDirectoryName($OutputFile)
+    $base = [IO.Path]::GetFileNameWithoutExtension($OutputFile)
+    $target = $OutputFile
+    for ($i = 1; $i -le 1000; $i++) {
+        try {
+            # File.Move は同時に別の変換が完了した場合も、先に作られたファイルを上書きしない。
+            [IO.File]::Move($SavedPath, $target)
+            if ($target -ne $OutputFile) { Write-Warn ('同名のファイルを残し、連番を付けて保存しました: {0}' -f $target) }
+            return $target
+        }
+        catch [System.IO.IOException] {
+            if (-not [IO.File]::Exists($target)) { throw }
+            $target = Join-Path $folder ('{0} ({1}).xlsx' -f $base, $i)
+        }
+    }
+    throw '同名の出力ファイルが多すぎます。別の出力名を指定してください。'
 }
 
 # =====================================================================================
@@ -2011,6 +2094,12 @@ function Invoke-Main {
             }
         }
         if ($datasets.Count -eq 0) { throw (New-Object System.ApplicationException 'グラフにできる CSV がありませんでした。') }
+
+        if ($CheckOnly) {
+            Write-Step ('CSV の確認が完了しました。成功 {0} 件、スキップ {1} 件、警告 {2} 件。Excel ブックは作成していません。' -f $datasets.Count, $skipped, $script:Warnings.Count)
+            $script:ExitCode = $(if ($script:Warnings.Count -gt 0) { 2 } else { 0 })
+            return
+        }
 
         # ---------- 3. 出力先 ----------
         if ([string]::IsNullOrWhiteSpace($OutputPath)) {
@@ -2070,6 +2159,8 @@ function Invoke-Main {
         Set-FontStyle -Font $dash.Cells(2, 1).Font -Size 9 -HexColor $script:ColorText
         $dash.Cells(3, 1).Value2 = [string](ConvertTo-CellText ('元データ: {0}' -f $resolved.BaseFolder))
         Set-FontStyle -Font $dash.Cells(3, 1).Font -Size 9 -HexColor $script:ColorText
+        [void]$dash.Hyperlinks.Add($dash.Cells(4, 1), '', ((Get-SheetRef $summaryName) + '!A1'), 'グラフと系列の一覧へ移動', '一覧へ »')
+        [void]$summary.Hyperlinks.Add($summary.Cells(3, 1), '', ((Get-SheetRef $dashName) + '!A1'), 'ダッシュボードへ移動', '« 戻る')
         $dashTop = $dash.Cells(5, 1).Top
         $margin = 10.0
         $gap = 12.0
@@ -2108,7 +2199,7 @@ function Invoke-Main {
                     $avgFmt = Get-ValueNumberFormat -Series $s -ForAverage
                 }
                 $unitText = ''
-                if ($ds.Unit) { $unitText = ConvertTo-CellText ([string]$ds.Unit) }
+                if ($s.Unit) { $unitText = ConvertTo-CellText ([string]$s.Unit) }
                 $cells = @(
                     ($summaryRows.Count + 1), (ConvertTo-CellText $ds.Title), ('■ ' + $s.Label), $s.Count,
                     $s.Min, $s.Max, $s.Avg, $s.Sum, $s.Last, $first, $lastT, (Format-Duration $s.Period),
@@ -2178,14 +2269,27 @@ function Invoke-Main {
 
         # ---------- 8. 保存 ----------
         Write-Step '保存しています...'
+        $tempName = 'cw-' + [guid]::NewGuid().ToString('N') + '.xlsx'
+        $savedPath = Join-Path ([IO.Path]::GetDirectoryName($out)) $tempName
         try {
-            $wb.SaveAs($out, $xl.OpenXmlWorkbook)
+            $wb.SaveAs($savedPath, $xl.OpenXmlWorkbook)
         }
         catch {
-            $fallback = Join-Path ([Environment]::GetFolderPath('MyDocuments')) (Split-Path -Path $out -Leaf)
+            $documents = [Environment]::GetFolderPath('MyDocuments')
+            if (-not $documents -or $documents -eq [IO.Path]::GetDirectoryName($out)) { throw }
+            $fallback = Join-Path $documents ([IO.Path]::GetFileName($out))
             Write-Warn ('{0} に保存できなかったため、{1} に保存します。({2})' -f $out, $fallback, $_.Exception.Message)
-            $wb.SaveAs($fallback, $xl.OpenXmlWorkbook)
+            $savedPath = Join-Path $documents $tempName
+            $wb.SaveAs($savedPath, $xl.OpenXmlWorkbook)
             $out = $fallback
+        }
+        try {
+            $wb.Close($false)
+            $script:ExcelBook = $null
+            $out = Publish-ExcelFile -SavedPath $savedPath -OutputFile $out
+        }
+        catch {
+            throw [System.ApplicationException]::new(('保存したブックの名前を確定できませんでした。保存先: {0} ({1})' -f $savedPath, $_.Exception.Message), $_.Exception)
         }
         $script:OutputFile = $out
 
@@ -2214,6 +2318,9 @@ function Invoke-Main {
     }
 }
 
+# ドットソースで読み込む場合は、テストから関数を Excel の起動なしで利用できるようにする。
+if ($MyInvocation.InvocationName -eq '.') { return }
+
 $script:ExcelApp = $null
 $script:ExcelBook = $null
 $script:Stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
@@ -2241,4 +2348,5 @@ if ($script:ExitCode -ne 1 -and $null -ne $script:OutputFile -and -not $NoOpen) 
     try { Invoke-Item -LiteralPath $script:OutputFile }
     catch { Write-Warn ('作成したブックを開けませんでした: {0}' -f $_.Exception.Message) }
 }
+if ($script:ExitCode -eq 0 -and $script:Warnings.Count -gt 0) { $script:ExitCode = 2 }
 exit $script:ExitCode
