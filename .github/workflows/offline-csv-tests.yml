@@ -1,0 +1,33 @@
+name: Offline CloudWatch CSV regressions
+
+on:
+  pull_request:
+  push:
+    branches: [main, 'fix/offline-csv-*']
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [powershell, pwsh]
+    defaults:
+      run:
+        shell: ${{ matrix.engine }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: CSV, chart data and local publish tests (no Excel installation)
+        run: ./tests/CloudWatchCsvToExcel.Tests.ps1
+  linux:
+    runs-on: ubuntu-latest
+    env:
+      TZ: America/New_York
+    steps:
+      - uses: actions/checkout@v4
+      - name: Offline tests including a daylight saving transition
+        shell: pwsh
+        run: ./tests/CloudWatchCsvToExcel.Tests.ps1

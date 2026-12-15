@@ -149,6 +149,28 @@ Label,"a,b",b
     Assert-Equal $ds.Series[0].Times[0] ([datetime]'2026-12-01T09:00:00') 'dd/MM/yyyy 列で 1～12 日も日/月/年で一貫解釈'
     Assert-Equal $ds.Series[0].Times[1] ([datetime]'2026-12-13T09:00:00') 'dd/MM/yyyy 列の 13 日'
 
+    $ds = Read-TestCsv "Epoch,annotation,value`n1797330000,2024-01-01T00:00:00Z,4`n1797330060,2024-01-01T00:00:00Z,6"
+    Assert-Equal $ds.Series[0].Count 2 '日付形の補助列より明示的な Epoch 時刻列が優先'
+    Assert-Equal $ds.Series[0].Sum 10 'Epoch を計測値として読まない'
+    Assert-Equal $ds.Period 60 '明示的な Epoch 時刻の間隔'
+
+    # America/New_York では両時刻が同じ 01:30 へ変換される。夏時間が
+    # 無い環境ではこの例は再現しないため、UTC に切り替える回帰は該当環境でのみ実行。
+    $dstLocal = [TimeZoneInfo]::ConvertTimeFromUtc(([datetime]'2024-11-03T05:30:00Z').ToUniversalTime(), [TimeZoneInfo]::Local)
+    if ([TimeZoneInfo]::Local.IsAmbiguousTime($dstLocal)) {
+        $savedZone = $TimeZone
+        try {
+            $TimeZone = 'Local'
+            $ds = Read-TestCsv "Timestamp,Value`n2024-11-03T05:30:00Z,10`n2024-11-03T06:30:00Z,20"
+            Assert-Equal $ds.Series[0].Count 2 '夏時間をまたぐ別時刻の値を失わない'
+            Assert-Equal $ds.Series[0].Sum 30 '夏時間をまたぐ合計値'
+            Assert-Equal $ds.Period 3600 '夏時間をまたぐ UTC 上の測定間隔'
+            Assert-Equal $ds.TzLabel 'UTC' '夏時間で UTC に切り替えた事実を明示'
+            Assert-Equal ($script:Warnings[0] -match '夏時間') $true '夏時間の時刻変換を警告'
+        }
+        finally { $TimeZone = $savedZone }
+    }
+
     # 時刻見出しのタイムゾーン表記 (UTC / JST) を自動解釈すること
     $ds = Read-TestCsv "Timestamp (JST),CPU`n2026/12/01 09:00:00,10`n2026/12/01 09:05:00,25"
     Assert-Equal $ds.Start ([datetime]'2026-12-01T00:00:00') '見出し (JST) から UTC へ変換'
@@ -264,6 +286,77 @@ Label,"a,b",b
     $InputPath = @($samples)
     Invoke-Main 6>$null
     Assert-Equal $script:ExitCode 0 '連続実行時に前回の警告を持ち越さない'
+
+    $ds = Read-TestCsv @'
+Id,m1,m2
+StatusCode,Complete,PartialData
+Label,Complete metric,Partial metric
+Period,300,60
+Timestamp,,
+2026-01-01T00:00:00Z,10,3
+2026-01-01T00:10:00Z,20,5
+'@
+    Assert-Equal $ds.Series[0].Period 300 'エクスポートのPeriodを欠測の推定で上書きしない'
+    Assert-Equal $ds.Series[1].Period 60 '系列ごとの明示Period'
+    Assert-Equal $ds.Series[1].Sum 8 '部分取得は観測値だけを保持'
+    Assert-Equal ($script:Warnings[0] -match 'StatusCode') $true '部分取得を確認モードでも警告'
+
+    # Stub only Excel's narrow COM-facing surface, then force small matrix blocks.
+    $wSheet = [pscustomobject]@{ Ranges = [Collections.Generic.List[object]]::new() }
+    $wSheet | Add-Member ScriptMethod Cells { param($Row,$Col) "$Row,$Col" }
+    $wSheet | Add-Member ScriptMethod Range { param($From,$To)
+        $o = [pscustomobject]@{ From=$From; To=$To; Value2=$null }
+        $this.Ranges.Add($o); return $o
+    }
+    $t = [datetime]'2026-01-01T00:00:00'
+    $ticks = [datetime[]]@($t,$t.AddMinutes(1),$t.AddMinutes(2),$t.AddMinutes(3))
+    $s = @(
+        [pscustomobject]@{Label='A';Times=[datetime[]]@($ticks[0],$ticks[3]);Values=[double[]]@(1,4)}
+        [pscustomobject]@{Label='B';Times=[datetime[]]@($ticks[2]);Values=[double[]]@(3)}
+    )
+    Write-DataSheetValues -Sheet $wSheet -Top 4 -Times $ticks -Series $s -CellBudget 9
+    Assert-Equal $wSheet.Ranges.Count 2 '詳細表をブロック分割'
+    Assert-Equal $wSheet.Ranges[0].From '4,1' '最初だけ見出し'
+    Assert-Equal $wSheet.Ranges[1].From '7,1' '次ブロックはデータ行から'
+    Assert-Equal $wSheet.Ranges[0].Value2[1,1] 1 '先頭の測定値'
+    Assert-Equal ($null -eq $wSheet.Ranges[1].Value2[0,1]) $true '境界後の欠損は空欄'
+    Assert-Equal $wSheet.Ranges[1].Value2[0,2] 3 '疎な系列を時刻に対応付ける'
+    Assert-Equal $wSheet.Ranges[1].Value2[1,1] 4 '末尾の測定値'
+    if (Initialize-CwFastCore) {
+        $heads = [string[]]@('A','B')
+        $tt = [datetime[][]]::new(2); $vv = [double[][]]::new(2); $cursor = [int[]]::new(2)
+        for ($ii = 0; $ii -lt 2; $ii++) { $tt[$ii] = $s[$ii].Times; $vv[$ii] = $s[$ii].Values }
+        $fastA = [CwFastCore]::BuildDataSheetBlock($ticks,$heads,$tt,$vv,$cursor,0,2)
+        $fastB = [CwFastCore]::BuildDataSheetBlock($ticks,$heads,$tt,$vv,$cursor,2,2)
+        Assert-Equal $fastA[1,1] 1 'C#ブロック先頭'
+        Assert-Equal ($null -eq $fastB[0,1]) $true 'C#ブロック空欄'
+        Assert-Equal $fastB[0,2] 3 'C#ブロック疎な系列'
+        Assert-Equal $fastB[1,1] 4 'C#ブロック末尾'
+    }
+
+    $subOut = Join-Path $work 'publish-target'
+    [void][IO.Directory]::CreateDirectory($subOut)
+    try {
+        $from = Join-Path $work 'local-stage.xlsx'
+        $want = Join-Path $subOut 'report.xlsx'
+        [IO.File]::WriteAllText($from,'new bytes')
+        [IO.File]::WriteAllText($want,'keep')
+        $pasted = Publish-ExcelFile $from $want
+        Assert-Equal ([IO.File]::ReadAllText($want)) 'keep' '別フォルダーでも既存保存を保護'
+        Assert-Equal ([IO.File]::ReadAllText($pasted)) 'new bytes' '移動先でステージして保存'
+        Assert-Equal (Test-Path -LiteralPath $from) $false '公開後に元の一時ファイルを削除'
+        Assert-Equal @(Get-ChildItem -LiteralPath $subOut -Filter '~cw-publish-*').Count 0 '移動先の一時ファイルを残さない'
+    } finally { Remove-Item -LiteralPath $subOut -Recurse -Force }
+
+    $dialogChecks = & {
+        . $converter -CheckOnly
+        $script:testDialogSource = $samples
+        function Show-InputDialog { return @{ Paths = @($script:testDialogSource); CheckOnly = $false } }
+        function Start-ExcelApplication { throw 'CheckOnly started Excel unexpectedly' }
+        Invoke-Main 6>$null
+        return $script:ExitCode
+    }
+    Assert-Equal $dialogChecks 0 '明示 -CheckOnly をダイアログが解除しない'
 
     if ($WithExcel) {
         $report = Join-Path $work 'sample.xlsx'
