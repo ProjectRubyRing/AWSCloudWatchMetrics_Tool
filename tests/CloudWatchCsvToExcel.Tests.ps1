@@ -210,6 +210,12 @@ Label,"a,b",b
     $axis = Get-ValueAxisSpec -Min 1 -Max 10 -Ticks 5
     Assert-Equal ($axis.Min -le 1 -and $axis.Max -ge 10) $true 'NaN/Infinity の軸固定指定を安全に無視'
     $YAxisMin = $null; $YAxisMax = $null
+    $YAxisMin = 0; $YAxisMax = 100
+    $axis = Get-ValueAxisSpec -Min 200 -Max 300 -Ticks 5
+    Assert-Equal $axis.DataOutside $true '固定軸の範囲外にあるデータを検出'
+    $axis = Get-ValueAxisSpec -Min 50 -Max 80 -Ticks 5
+    Assert-Equal $axis.DataOutside $false '固定軸の範囲内のデータは検出しない'
+    $YAxisMin = $null; $YAxisMax = $null
     $axis = Get-ValueAxisSpec -Min 1e-20 -Max 5e-20 -Ticks 4
     Assert-Equal ($axis.Step -lt 1e-19 -and $axis.Step -gt 0) $true '微小な目盛'
     Assert-Equal (Get-AxisNumberFormat 0 50 10) '#,##0' '整数目盛で末尾の小数点を表示しない'
