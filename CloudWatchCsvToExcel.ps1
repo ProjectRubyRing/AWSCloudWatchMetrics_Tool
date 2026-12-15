@@ -1785,6 +1785,9 @@ function Get-ValueAxisSpec {
     param([double]$Min, [double]$Max, [int]$Ticks)
     $fixMin = ($null -ne $YAxisMin) -and (-not [double]::IsNaN([double]$YAxisMin)) -and (-not [double]::IsInfinity([double]$YAxisMin))
     $fixMax = ($null -ne $YAxisMax) -and (-not [double]::IsNaN([double]$YAxisMax)) -and (-not [double]::IsInfinity([double]$YAxisMax))
+    # 固定値を適用する前のデータ範囲を保持する (固定軸がデータを範囲外にする検出に使う)
+    $dataMin = $Min
+    $dataMax = $Max
     if ($fixMin) { $Min = [double]$YAxisMin }
     if ($fixMax) { $Max = [double]$YAxisMax }
     if ($fixMin -and $fixMax -and $Min -gt $Max) {
@@ -1796,8 +1799,6 @@ function Get-ValueAxisSpec {
             Write-Warn 'YAxisMin が YAxisMax より大きいため、入れ替えて使用します。'
         }
     }
-    $dataMin = $Min
-    $dataMax = $Max
     if ($Max -le $Min) {
         $basis = $(if ($fixMin) { $Min } else { $Max })
         $pad = [Math]::Abs($basis) * 0.1
@@ -1830,7 +1831,9 @@ function Get-ValueAxisSpec {
     if (-not $fixMin -and $Min -gt $dataMin) { $Min = Get-RoundedScaleValue -Value ($Min - $step) -Step $step }
     if (-not $fixMax -and $Max -lt $dataMax) { $Max = Get-RoundedScaleValue -Value ($Max + $step) -Step $step }
     if ($Max -le $Min) { $Max = $Min + $step }
-    return @{ Min = $Min; Max = $Max; Step = $step }
+    # 固定した端のせいでデータ全体が軸の範囲外になるとグラフが空に見えるため、検出して呼び出し側で警告する
+    $dataOutside = ($fixMin -and $dataMax -lt $Min) -or ($fixMax -and $dataMin -gt $Max)
+    return @{ Min = $Min; Max = $Max; Step = $step; DataOutside = [bool]$dataOutside }
 }
 
 # 軸の最小・最大を、現在の自動範囲と矛盾しない順で設定する
@@ -2204,6 +2207,9 @@ function Add-CwChart {
         if ($null -eq $minV) { $minV = 0.0; $maxV = 1.0 }
         $ticks = [int][Math]::Max(3.0, [Math]::Min(8.0, [Math]::Floor(($Height - 90.0) / 38.0)))
         $vs = Get-ValueAxisSpec -Min ([double]$minV) -Max ([double]$maxV) -Ticks $ticks
+        if ($vs.DataOutside -and -not $SuppressWarnings) {
+            Write-Warn ('{0}: データが固定した Y 軸の範囲 ({1} ～ {2}) の外にあるため、このグラフでは表示されません。-YAxisMin / -YAxisMax の指定を確認してください。' -f $Dataset.File.Name, $vs.Min, $vs.Max)
+        }
         $ay = $ch.Axes($xl.Value)
         Set-AxisMinMax -Axis $ay -Min ([double]$vs.Min) -Max ([double]$vs.Max)
         try { $ay.MajorUnit = [double]$vs.Step }
@@ -2962,7 +2968,14 @@ function Publish-ExcelFile {
             return $target
         }
         catch [System.IO.IOException] {
-            if (-not [IO.File]::Exists($target)) { throw }
+            if (-not [IO.File]::Exists($target)) {
+                # 保存用一時ファイルと出力先が別ドライブの場合、File.Move は失敗する。
+                # コピー + 元ファイル削除で代替する (既存ファイルを上書きしない性質は変わらない)。
+                [IO.File]::Copy($SavedPath, $target)
+                [IO.File]::Delete($SavedPath)
+                if ($target -ne $OutputFile) { Write-Warn ('同名のファイルを残し、連番を付けて保存しました: {0}' -f $target) }
+                return $target
+            }
             $target = Join-Path $folder ('{0} ({1}).xlsx' -f $base, $i)
         }
     }
