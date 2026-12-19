@@ -358,6 +358,114 @@ Timestamp,,
     }
     Assert-Equal $dialogChecks 0 '明示 -CheckOnly をダイアログが解除しない'
 
+    # ---- 2026-12 見直しで追加した回帰テスト ----
+
+    # 先頭の並び順用番号だけを除き、日付で始まるファイル名は日付を残す
+    Assert-Equal (Get-CwTitleFromFileName '01_CPU.csv') 'CPU' '並び順用番号を除く'
+    Assert-Equal (Get-CwTitleFromFileName '001 - 接続数.csv') '接続数' '番号と区切りを除く'
+    Assert-Equal (Get-CwTitleFromFileName '2026-12-01 CPU.csv') '2026-12-01 CPU' '日付で始まる名前を欠けさせない'
+    Assert-Equal (Get-CwTitleFromFileName '2026-12_月次.csv') '2026-12_月次' '年月で始まる名前を欠けさせない'
+    Assert-Equal (Get-CwTitleFromFileName '12-01-2026 CPU.csv') '12-01-2026 CPU' '月日年で始まる名前を欠けさせない'
+    Assert-Equal (Get-CwTitleFromFileName '5xx エラー.csv') '5xx エラー' '数字で始まる名前はそのまま'
+
+    # 間隔の表記
+    Assert-Equal (Format-Duration 300) '5 分' '5 分'
+    Assert-Equal (Format-Duration 90) '1 分 30 秒' '90 秒を分と秒で表記'
+    Assert-Equal (Format-Duration 5400) '1 時間 30 分' '90 分を時間と分で表記'
+    Assert-Equal (Format-Duration 86400) '1 日' '1 日'
+    Assert-Equal (Format-Duration 0.5) '0.5 秒' '小数の秒はカルチャによらずピリオド'
+    Assert-Equal (Format-Duration 0) '不明' '間隔なし'
+
+    # タイムゾーンの表示は実行した時点ではなく、データの時刻での UTC オフセットを使う
+    $savedZone = $TimeZone
+    try {
+        $TimeZone = 'Local'
+        $ds = Read-TestCsv "Timestamp,Value`n2026-07-01T00:00:00Z,1`n2026-07-01T00:05:00Z,2"
+        $localStart = [TimeZoneInfo]::ConvertTimeFromUtc(([datetime]'2026-07-01T00:00:00'), [TimeZoneInfo]::Local)
+        $off = [TimeZoneInfo]::Local.GetUtcOffset($localStart)
+        $sign = if ($off.Ticks -lt 0) { '-' } else { '+' }
+        $abs = $off.Duration()
+        $expectLabel = 'UTC{0}{1:00}:{2:00} (PC のローカル時刻)' -f $sign, [int][Math]::Floor($abs.TotalHours), $abs.Minutes
+        Assert-Equal $ds.TzLabel $expectLabel 'データ時刻の UTC オフセットを表示'
+    }
+    finally { $TimeZone = $savedZone }
+
+    # 夏時間のある地域: -AssumeUtc でも値を失わず UTC で集計し、読み込み時の警告を重複させない
+    if ([TimeZoneInfo]::Local.IsAmbiguousTime($dstLocal)) {
+        $savedZone = $TimeZone
+        $savedAssume = $AssumeUtc
+        try {
+            $TimeZone = 'Local'
+            $AssumeUtc = $true
+            $ds = Read-TestCsv "Timestamp,Value`n2024-11-03 05:30:00,10`n2024-11-03 06:30:00,20"
+            Assert-Equal $ds.Series[0].Count 2 '-AssumeUtc でも夏時間をまたぐ値を失わない'
+            Assert-Equal $ds.TzLabel 'UTC' '-AssumeUtc の夏時間で UTC に切り替え'
+            $AssumeUtc = $false
+            $ds = Read-TestCsv "Timestamp,Value`n2024-11-03T05:30:00Z,10`n`"broken`"x,1`n2024-11-03T06:30:00Z,20"
+            Assert-Equal $script:Warnings.Count 2 'UTC で集計し直しても読み込み時の警告は 1 回'
+            Assert-Equal $ds.Series[0].Sum 30 '集計し直した値'
+        }
+        finally { $TimeZone = $savedZone; $AssumeUtc = $savedAssume }
+    }
+
+    # 高速経路 (C#) と従来の PowerShell 経路が同じ結果になること
+    if (Initialize-CwFastCore) {
+        # TextFieldParser と高速 CSV 解析の一致 (高速解析が引き受けた入力だけを比較)
+        $alpha = [char[]]@('a', 'b', ' ', "`t", ',', ';', '"', "`n", "`r", '1', '.', [char]0x3000, [char]0xA0)
+        $rnd = [Random]::new(20261220)
+        $compared = 0
+        for ($n = 0; $n -lt 1500; $n++) {
+            $len = $rnd.Next(0, 24)
+            $sb = [Text.StringBuilder]::new()
+            for ($i = 0; $i -lt $len; $i++) { [void]$sb.Append($alpha[$rnd.Next($alpha.Length)]) }
+            $text = $sb.ToString()
+            foreach ($d in ',', "`t", ';') {
+                $fast = $null
+                if (-not [CwFastCore]::TryParseCsvSimple($text, [char]$d, [ref]$fast)) { continue }
+                $script:Warnings.Clear()
+                $ref = ConvertFrom-CsvTextRows -Text $text -Delimiter $d 6>$null
+                $same = ($script:Warnings.Count -eq 0 -and $ref.Count -eq $fast.Count)
+                for ($r = 0; $same -and $r -lt $fast.Count; $r++) {
+                    $same = ($ref[$r].Length -eq $fast[$r].Length) -and (($ref[$r] -join [char]1) -ceq ($fast[$r] -join [char]1))
+                }
+                if (-not $same) { throw ('高速 CSV 解析が TextFieldParser と異なります: [{0}]' -f ($text -replace "`r", '\r' -replace "`n", '\n')) }
+                $compared++
+            }
+        }
+        Assert-Equal ($compared -gt 1000) $true ('高速 CSV 解析と TextFieldParser の一致 ({0} 件)' -f $compared)
+
+        function Get-DatasetFingerprint {
+            param($Dataset)
+            $sb = [Text.StringBuilder]::new()
+            [void]$sb.AppendLine(('{0}|{1}|{2}|{3}|{4}|{5}|{6}' -f $Dataset.Layout, $Dataset.Unit, $Dataset.Period, $Dataset.Start.Ticks, $Dataset.End.Ticks, $Dataset.TzLabel, ($Dataset.Meta -join '/')))
+            foreach ($s in $Dataset.Series) {
+                [void]$sb.AppendLine(('{0}|{1}|{2}|{3}|{4}|{5}' -f $s.Label, $s.Unit, $s.Period, $s.Count, (($s.Times | ForEach-Object { $_.Ticks }) -join ','), (($s.Values | ForEach-Object { $_.ToString('R', [Globalization.CultureInfo]::InvariantCulture) }) -join ',')))
+            }
+            return $sb.ToString()
+        }
+        $t0 = [datetime]'2026-12-01T00:00:00'
+        $cases = [Collections.Generic.List[string]]::new()
+        $lines = for ($i = 0; $i -lt 300; $i++) { '"{0:yyyy-MM-ddTHH:mm:ss.fffZ}","{1}","{2}"' -f $t0.AddMinutes($i), (($i * 7) % 101), $(if ($i % 9 -eq 0) { '' } elseif ($i % 13 -eq 0) { 'N/A' } elseif ($i % 17 -eq 0) { 'x' } else { '{0}.5%' -f $i }) }
+        $cases.Add("`"Timestamp`",`"a`",`"b`"`n" + ($lines -join "`n"))
+        $lines = for ($i = 0; $i -lt 200; $i++) { '{0:yyyy/MM/dd HH:mm},{1},{2},{3}' -f $t0.AddMinutes($i), @('web', 'Web', '01')[$i % 3], ($i % 50), @('Count', 'Bytes')[$i % 2] }
+        $cases.Add("Timestamp,Label,Value,Unit`n" + ($lines -join "`n"))
+        $hdr = (0..99 | ForEach-Object { $t0.AddMinutes(5 * $_).ToString('yyyy-MM-ddTHH:mm:ssZ') }) -join ';'
+        $cases.Add("Label;Unit;$hdr`nr1;Bytes;" + ((0..99 | ForEach-Object { '{0},25' -f $_ }) -join ';') + "`nUnit;;" + ((0..99 | ForEach-Object { 'Bytes' }) -join ';'))
+        $cases.Add("Id,m1,m2`nStatusCode,Complete,PartialData`nLabel,x,y`nPeriod,300,60`nTimestamp,,`n" + ((0..50 | ForEach-Object { '{0:yyyy-MM-ddTHH:mm:ssZ},{1},' -f $t0.AddMinutes(5 * $_), $_ }) -join "`n") + "`n`"broken`"x,1`n`"multi`nline`",2")
+        $saved = $script:FastCoreMinChars
+        try {
+            foreach ($csv in $cases) {
+                $prints = foreach ($limit in 0, [int]::MaxValue) {
+                    $script:FastCoreMinChars = $limit
+                    $ds = Read-TestCsv $csv
+                    (Get-DatasetFingerprint $ds) + '#' + ($script:Warnings -join '/')
+                }
+                Assert-Equal $prints[0] $prints[1] ('高速経路と従来経路の集計結果が一致 ({0})' -f $csv.Substring(0, 20))
+            }
+        }
+        finally { $script:FastCoreMinChars = $saved }
+    }
+
     if ($WithExcel) {
         $report = Join-Path $work 'sample.xlsx'
         powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File $converter $samples -OutputPath $report -NoOpen

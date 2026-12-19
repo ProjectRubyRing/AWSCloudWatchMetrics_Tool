@@ -136,6 +136,9 @@ $script:Warnings = New-Object 'System.Collections.Generic.List[string]'
 $script:YAxisSwapped = $false
 $script:VisualBasicLoaded = $false
 $script:FastCoreState = 0   # 0=未試行, 1=利用可能, -1=利用不可 (AppLocker 等)
+# この文字数以上の CSV は、解析・列判定・縦持ち/横方向の集計に C# の高速経路を使う。
+# 小さな CSV ではコンパイル時間の方が長いため、従来どおり PowerShell だけで処理する。
+$script:FastCoreMinChars = 100000
 $script:ColorCache = @{}
 
 # CloudWatch の既定の系列色 (D3 category10 → category20 の淡色)
@@ -230,14 +233,19 @@ function Get-NaturalSortKey {
     return [regex]::Replace($Name.ToLowerInvariant(), '\d+', { param($m) $m.Value.PadLeft(20, '0') })
 }
 
-# 秒数 → 「5 分」「1 時間」などの表記
+# 秒数 → 「5 分」「1 時間 30 分」などの表記
 function Format-Duration {
     param([double]$Seconds)
-    if ($Seconds -le 0) { return '不明' }
-    if ($Seconds % 86400 -eq 0) { return ('{0} 日' -f ($Seconds / 86400)) }
-    if ($Seconds % 3600 -eq 0) { return ('{0} 時間' -f ($Seconds / 3600)) }
-    if ($Seconds % 60 -eq 0) { return ('{0} 分' -f ($Seconds / 60)) }
-    return ('{0} 秒' -f $Seconds)
+    if ($Seconds -le 0 -or [double]::IsNaN($Seconds) -or [double]::IsInfinity($Seconds)) { return '不明' }
+    if ($Seconds -ne [Math]::Floor($Seconds) -or $Seconds -gt 9e15) { return ('{0} 秒' -f $Seconds.ToString('0.###', $script:Inv)) }
+    $rest = [long]$Seconds
+    $parts = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($unit in @(@(86400, '日'), @(3600, '時間'), @(60, '分'), @(1, '秒'))) {
+        $q = [long][Math]::Floor($rest / [long]$unit[0])
+        if ($q -gt 0) { $parts.Add(('{0} {1}' -f $q, $unit[1])) }
+        $rest -= $q * [long]$unit[0]
+    }
+    return ($parts -join ' ')
 }
 
 # Excel のシート名として使える文字列に変換 (31 文字以内・禁止文字除去・重複回避)
@@ -452,7 +460,11 @@ function Get-CsvDelimiter {
 # de-DE は "13.916" を 13916 と読むため、ピリオド小数のメトリクスが桁違いになる。
 # IP アドレス (10.0.1.5) やカンマ区切り CSV 内の桁区切り整数 ("1,234") も誤判定しない。
 function Get-CwNumberCulture {
-    param($Rows, [string]$Delimiter = ',')
+    param($Rows, [string]$Delimiter = ',', [bool]$UseFast = $false)
+    if ($UseFast) {
+        if ([CwFastCore]::PreferCommaDecimal($Rows, ($Delimiter -eq ','))) { return [System.Globalization.CultureInfo]::GetCultureInfo('de-DE') }
+        return $script:Inv
+    }
     $dotDec = 0
     $commaDec = 0
     for ($r = 0; $r -lt $Rows.Count; $r++) {
@@ -490,7 +502,12 @@ function Get-CwNumberCulture {
 
 # CSV テキスト → 行 (string[]) のリスト。引用符・改行入りフィールドにも対応
 function ConvertFrom-CsvTextRows {
-    param([string]$Text, [string]$Delimiter)
+    param([string]$Text, [string]$Delimiter, [bool]$UseFast = $false)
+    if ($UseFast) {
+        # 引用符の異常などが無い通常の CSV は C# で一括解析する (TextFieldParser と同じ結果)。
+        $fastRows = $null
+        if ([CwFastCore]::TryParseCsvSimple($Text, [char]$Delimiter, [ref]$fastRows)) { return , $fastRows }
+    }
     if (-not $script:VisualBasicLoaded) {
         Add-Type -AssemblyName Microsoft.VisualBasic
         $script:VisualBasicLoaded = $true
@@ -517,7 +534,7 @@ function ConvertFrom-CsvTextRows {
                 $bad++
             }
         }
-        if ($bad -gt 0) { Write-Warn ('{0}: CSV として解析できない行を {1} 行スキップしました。' -f $script:CurrentFileName, $bad) }
+        if ($bad -gt 0) { Write-Warn ('{0}: CSV の形式として読み取れない行 (引用符の対応が取れていない など) が {1} 行あったため、読み飛ばしました。' -f $script:CurrentFileName, $bad) }
     }
     finally {
         $parser.Close()
@@ -824,6 +841,21 @@ function New-SeriesBuilder {
     }
 }
 
+# 縦持ち形式の 1 系列分。表示名はラベル列の値 (値の列が複数あれば列名も付ける)
+function New-CwLongSeriesBuilder {
+    param([string[]]$Parts, [int]$NumCol, $NumCols, [int]$LabelColCount, [string[]]$Header, $Unit, [bool]$MixedUnits, [double]$DeclaredPeriod)
+    $label = ($Parts -join ' ').Trim()
+    if ($NumCols.Count -gt 1 -or $LabelColCount -eq 0) {
+        $hn = (Get-Cell $Header $NumCol).Trim()
+        if ($hn.Length -eq 0) { $hn = '値' + ($NumCols.IndexOf($NumCol) + 1) }
+        $label = ($label + ' ' + $hn).Trim()
+    }
+    if ($label.Length -eq 0) { $label = '値' }
+    $seriesUnit = $Unit
+    if ($MixedUnits) { $seriesUnit = $Parts[-1] }
+    return (New-SeriesBuilder -Label $label -Unit $seriesUnit -DeclaredPeriod $DeclaredPeriod)
+}
+
 # 大容量 CSV / 多系列向けに C# の高速ループを遅延コンパイルする。
 # AppLocker 等で csc.exe が使えない環境では PowerShell 実装へ自動でフォールバックする。
 function Initialize-CwFastCore {
@@ -1095,6 +1127,247 @@ public static class CwFastCore {
         }
         return arr;
     }
+
+    // ---- 大きな CSV 向けの高速経路 (PowerShell 実装と同じ判定・同じ結果を返す) ----
+
+    // TextFieldParser (Delimited, HasFieldsEnclosedInQuotes, TrimWhiteSpace) と同じ結果になる
+    // 単純な行だけを高速に解析する。引用符の異常・改行を含むフィールドなど判断の分かれる入力では
+    // false を返し、呼び出し側が TextFieldParser で全体を解析し直す。
+    public static bool TryParseCsvSimple(string text, char delim, out List<string[]> rows) {
+        rows = new List<string[]>();
+        int len = text.Length;
+        int pos = 0;
+        var fields = new List<string>();
+        var sb = new System.Text.StringBuilder();
+        while (pos < len) {
+            int eol = pos;
+            while (eol < len && text[eol] != '\r' && text[eol] != '\n') eol++;
+            int next = eol;
+            if (next < len) {
+                if (text[next] == '\r' && next + 1 < len && text[next + 1] == '\n') next += 2; else next += 1;
+            }
+            int lineStart = pos;
+            pos = next;
+            // 空白だけの行は TextFieldParser も読み飛ばす
+            bool blank = true;
+            for (int i = lineStart; i < eol; i++) { if (!char.IsWhiteSpace(text[i])) { blank = false; break; } }
+            if (blank) continue;
+            fields.Clear();
+            int p = lineStart;
+            while (true) {
+                int q = p;
+                while (q < eol && (text[q] == ' ' || (text[q] == '\t' && delim != '\t'))) q++;
+                if (q < eol && text[q] == '"') {
+                    sb.Length = 0;
+                    int k = q + 1;
+                    bool closed = false;
+                    while (k < eol) {
+                        char ch = text[k];
+                        if (ch == '"') {
+                            if (k + 1 < eol && text[k + 1] == '"') { sb.Append('"'); k += 2; continue; }
+                            closed = true;
+                            k++;
+                            break;
+                        }
+                        sb.Append(ch);
+                        k++;
+                    }
+                    if (!closed) { rows = null; return false; }
+                    int afterQuote = k;
+                    while (k < eol && (text[k] == ' ' || (text[k] == '\t' && delim != '\t'))) k++;
+                    if (k >= eol) {
+                        // 閉じ引用符の後に空白だけがある行末では TextFieldParser が空の列を追加するため任せる
+                        if (afterQuote != eol) { rows = null; return false; }
+                        fields.Add(sb.ToString().Trim());
+                        break;
+                    }
+                    if (text[k] != delim) { rows = null; return false; }
+                    fields.Add(sb.ToString().Trim());
+                    p = k + 1;
+                    continue;
+                }
+                int d = p;
+                while (d < eol && text[d] != delim) {
+                    if (text[d] == '"') { rows = null; return false; }
+                    d++;
+                }
+                fields.Add(text.Substring(p, d - p).Trim());
+                if (d >= eol) break;
+                p = d + 1;
+            }
+            bool nonEmpty = false;
+            for (int i = 0; i < fields.Count; i++) { if (fields[i].Length > 0) { nonEmpty = true; break; } }
+            if (nonEmpty) rows.Add(fields.ToArray());
+        }
+        return true;
+    }
+
+    private static readonly RegexOptions RxOpts = RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
+    private static readonly Regex RxCultureDecimal = new Regex(@"^[+-]?\d+(?:[.,]\d+)+(?:[eE][+-]?\d+)?\s*%?$", RxOpts);
+    private static readonly Regex RxIsoDotDate = new Regex(@"^\d{4}\.\d{1,2}\.\d{1,2}$", RxOpts);
+    private static readonly Regex RxDeThousands = new Regex(@"^[+-]?\d{1,3}(?:\.\d{3}){2,}(?:,\d+)?\s*%?$", RxOpts);
+    private static readonly Regex RxEnThousands = new Regex(@"^[+-]?\d{1,3}(?:,\d{3}){2,}(?:\.\d+)?\s*%?$", RxOpts);
+    private static readonly Regex RxSingleCommaThousands = new Regex(@"^[+-]?[1-9]\d{0,2},\d{3}\s*%?$", RxOpts);
+
+    // Get-CwNumberCulture と同じ規則で、小数点がピリオド / カンマの値を数える
+    public static bool PreferCommaDecimal(List<string[]> rows, bool commaDelimited) {
+        int dotDec = 0, commaDec = 0;
+        for (int r = 0; r < rows.Count; r++) {
+            string[] row = rows[r];
+            for (int c = 0; c < row.Length; c++) {
+                string t = row[c];
+                if (t.Length < 2 || (t.IndexOf('.') < 0 && t.IndexOf(',') < 0)) continue;
+                if (!RxCultureDecimal.IsMatch(t) || RxIsoDotDate.IsMatch(t)) continue;
+                int dot = t.LastIndexOf('.');
+                int comma = t.LastIndexOf(',');
+                if (comma < 0 && dot != t.IndexOf('.')) {
+                    if (RxDeThousands.IsMatch(t)) commaDec++;
+                } else if (dot < 0 && comma != t.IndexOf(',')) {
+                    if (RxEnThousands.IsMatch(t)) dotDec++;
+                } else if (comma >= 0 && dot >= 0) {
+                    if (comma > dot) commaDec++; else dotDec++;
+                } else if (comma >= 0) {
+                    if (commaDelimited && RxSingleCommaThousands.IsMatch(t)) continue;
+                    commaDec++;
+                } else {
+                    dotDec++;
+                }
+                if (dotDec + commaDec >= 300) break;
+            }
+            if (dotDec + commaDec >= 300 || (r >= 299 && dotDec + commaDec > 0)) break;
+        }
+        return commaDec > dotDec;
+    }
+
+    private static bool TryParseMetric(string s, CultureInfo cult, out double v) {
+        if (s.Length > 0 && s[s.Length - 1] == '%') s = s.Substring(0, s.Length - 1).TrimEnd();
+        return double.TryParse(s, NumberStyles.Float | NumberStyles.AllowThousands, cult, out v) && !double.IsNaN(v) && !double.IsInfinity(v);
+    }
+
+    // 縦方向の CSV で列の種類を判定する。数値は件数だけ数え、文字列は PowerShell 側の追加判定に渡す
+    public static void ClassifyColumns(List<string[]> rows, List<int> dataIdx, int sampleN, int tc, CultureInfo cult,
+        int[] numCount, List<int> textCols, List<string> textValues)
+    {
+        for (int i = 0; i < sampleN; i++) {
+            string[] row = rows[dataIdx[i]];
+            for (int c = 0; c < row.Length; c++) {
+                if (c == tc) continue;
+                string s = row[c];
+                if (s.Length == 0 || IsMissing(s)) continue;
+                double v;
+                if (TryParseMetric(s, cult, out v)) { numCount[c]++; continue; }
+                textCols.Add(c);
+                textValues.Add(s);
+            }
+        }
+    }
+
+    // 縦持ち形式 (時刻・ラベル・値) を系列ごとに振り分ける。系列は最初に現れた順
+    public static int ParseLongFormat(List<string[]> rows, List<int> dataIdx, List<DateTime> dataTimes,
+        int[] keyCols, int[] numCols, CultureInfo cult,
+        List<string[]> partsOut, List<int> numColOut, List<List<DateTime>> timesOut, List<List<double>> valuesOut)
+    {
+        var map = new Dictionary<string, int>(StringComparer.Ordinal);
+        var parts = new string[keyCols.Length];
+        int invalid = 0;
+        for (int i = 0; i < dataIdx.Count; i++) {
+            string[] row = rows[dataIdx[i]];
+            for (int k = 0; k < keyCols.Length; k++) {
+                int c = keyCols[k];
+                parts[k] = c < row.Length ? row[c] : "";
+            }
+            string key = string.Join("\0", parts);
+            for (int n = 0; n < numCols.Length; n++) {
+                int nc = numCols[n];
+                if (nc >= row.Length) continue;
+                string s = row[nc];
+                if (s.Length == 0) continue;
+                double v;
+                if (!TryParseMetric(s, cult, out v)) {
+                    string m = s[s.Length - 1] == '%' ? s.Substring(0, s.Length - 1).TrimEnd() : s;
+                    if (!IsMissing(m)) invalid++;
+                    continue;
+                }
+                string id = nc.ToString(CultureInfo.InvariantCulture) + ":" + key;
+                int idx;
+                if (!map.TryGetValue(id, out idx)) {
+                    idx = partsOut.Count;
+                    map.Add(id, idx);
+                    partsOut.Add((string[])parts.Clone());
+                    numColOut.Add(nc);
+                    timesOut.Add(new List<DateTime>());
+                    valuesOut.Add(new List<double>());
+                }
+                timesOut[idx].Add(dataTimes[i]);
+                valuesOut[idx].Add(v);
+            }
+        }
+        return invalid;
+    }
+
+    // 時刻が横方向の CSV で 1 行 (1 系列) 分の値を読む
+    public static int ParseRowValues(string[] row, List<int> timeCols, List<DateTime> colTimes, CultureInfo cult,
+        List<DateTime> outTimes, List<double> outValues)
+    {
+        int invalid = 0;
+        for (int k = 0; k < timeCols.Count; k++) {
+            int c = timeCols[k];
+            if (c >= row.Length) continue;
+            string s = row[c];
+            if (s.Length == 0) continue;
+            double v;
+            if (TryParseMetric(s, cult, out v)) {
+                outTimes.Add(colTimes[k]);
+                outValues.Add(v);
+            } else {
+                string m = s[s.Length - 1] == '%' ? s.Substring(0, s.Length - 1).TrimEnd() : s;
+                if (!IsMissing(m)) invalid++;
+            }
+        }
+        return invalid;
+    }
+
+    public static int MaxColumns(List<string[]> rows) {
+        int max = 0;
+        for (int i = 0; i < rows.Count; i++) { if (rows[i].Length > max) max = rows[i].Length; }
+        return max;
+    }
+
+    public static List<string> GetColumn(List<string[]> rows, int col) {
+        var cells = new List<string>(rows.Count);
+        for (int i = 0; i < rows.Count; i++) { string[] row = rows[i]; cells.Add(col < row.Length ? row[col] : ""); }
+        return cells;
+    }
+
+    // 解析できた時刻の行を集める。最初の時刻より後で時刻を解析できなかった行数を返す
+    public static int CollectTimedRows(object[] parsed, List<int> dataIdx, List<DateTime> dataTimes, out int firstData) {
+        firstData = -1;
+        int skipped = 0;
+        for (int r = 0; r < parsed.Length; r++) {
+            object t = parsed[r];
+            if (t == null) { if (firstData >= 0) skipped++; continue; }
+            if (firstData < 0) firstData = r;
+            dataIdx.Add(r);
+            dataTimes.Add((DateTime)t);
+        }
+        return skipped;
+    }
+
+    // 変換後のローカル時刻に、夏時間による重複 (あいまいな時刻) や UTC オフセットの変化があるか
+    public static bool HasLocalOffsetChange(List<DateTime> times) {
+        TimeZoneInfo zone = TimeZoneInfo.Local;
+        bool has = false;
+        TimeSpan offset = TimeSpan.Zero;
+        for (int i = 0; i < times.Count; i++) {
+            DateTime t = times[i];
+            if (zone.IsAmbiguousTime(t)) return true;
+            TimeSpan o = zone.GetUtcOffset(t);
+            if (has && o != offset) return true;
+            offset = o;
+            has = true;
+        }
+        return false;
+    }
 }
 '@
         $script:FastCoreState = 1
@@ -1231,45 +1504,76 @@ function Get-CwPeriodSeconds {
     return [double]$repeatedMin
 }
 
+# ファイル名からグラフのタイトルを作る。先頭の並び順用番号 (01_ など) は除くが、
+# 2026-12-01 や 12-01-2026 のような日付は番号とみなさず残す。
+function Get-CwTitleFromFileName {
+    param([string]$FileName)
+    $baseName = [System.IO.Path]::GetFileNameWithoutExtension($FileName)
+    $title = $baseName
+    if ($baseName -notmatch '^(?:\d{4}[-_./]\d{1,2}(?:[-_./]\d{1,2})?|\d{1,2}[-./]\d{1,2}[-./]\d{2,4})(?!\d)') {
+        $title = ($baseName -replace '^\d+[_\-\s\.]+', '').Trim()
+    }
+    if ($title.Length -eq 0) { $title = $baseName }
+    return $title
+}
+
+# 指定時刻 (省略時は現在) における PC のローカル時刻の UTC からのずれ
 function Get-LocalOffsetText {
-    $off = [System.TimeZoneInfo]::Local.GetUtcOffset([datetime]::Now)
+    param([Nullable[datetime]]$At)
+    $when = if ($null -ne $At) { [datetime]$At } else { [datetime]::Now }
+    $off = [System.TimeZoneInfo]::Local.GetUtcOffset($when)
     $sign = '+'
     if ($off.Ticks -lt 0) { $sign = '-'; $off = $off.Negate() }
     return ('UTC{0}{1:00}:{2:00}' -f $sign, [int][Math]::Floor($off.TotalHours), $off.Minutes)
 }
 
 function Get-TimeZoneLabel {
+    param([Nullable[datetime]]$SampleTime)
     if ($script:SeenZoned -and $script:SeenNaive -and -not $AssumeUtc -and $TimeZone -ne 'AsIs') {
-        Write-Warn ('{0}: タイムゾーンの有無が混在しています。情報のない時刻は変換していません。' -f $script:CurrentFileName)
-        return ($TimeZone + ' (タイムゾーン情報なしの行は変換なし)')
+        Write-Warn ('{0}: タイムゾーン付きの時刻と付いていない時刻が混在しています。タイムゾーンの付いていない時刻は変換せず、CSV の表記のまま使いました。' -f $script:CurrentFileName)
+        if ($TimeZone -eq 'Local') { return ((Get-LocalOffsetText $SampleTime) + ' (PC のローカル時刻。タイムゾーンの付いていない時刻は CSV の表記のまま)') }
+        return 'UTC (タイムゾーンの付いていない時刻は CSV の表記のまま)'
     }
     if ($script:SeenZoned -or ($AssumeUtc -and $script:SeenNaive)) {
         switch ($TimeZone) {
-            'Local' { return ((Get-LocalOffsetText) + ' (PC のローカル時刻)') }
+            'Local' { return ((Get-LocalOffsetText $SampleTime) + ' (PC のローカル時刻)') }
             'UTC'   { return 'UTC' }
             default { return 'CSV に記載の時刻のまま' }
         }
     }
-    return 'CSV に記載の時刻のまま (タイムゾーン情報なし)'
+    return 'CSV に記載の時刻のまま (CSV にタイムゾーンの記載なし)'
 }
 
 function Read-CwCsv {
-    param([System.IO.FileInfo]$File)
+    # $Preparsed: 夏時間のため UTC で集計し直すときに、読み込み・解析済みの内容を再利用する (内部用)
+    param([System.IO.FileInfo]$File, $Preparsed = $null)
 
     $script:HeaderOffsetMinutes = $null
     $incomplete = 0
     try {
-        $content = Read-TextFileAutoEncoding -Path $File.FullName
-        $text = $content.Text
-        if ([string]::IsNullOrWhiteSpace($text)) { throw 'ファイルが空です。' }
-        $delim = Get-CsvDelimiter -Text $text
-        $rows = ConvertFrom-CsvTextRows -Text $text -Delimiter $delim
-        $cult = Get-CwNumberCulture -Rows $rows -Delimiter $delim
+        if ($null -ne $Preparsed) {
+            $content = $Preparsed.Content
+            $delim = $Preparsed.Delimiter
+            $rows = $Preparsed.Rows
+            $cult = $Preparsed.Culture
+            $useFast = $Preparsed.UseFast
+        }
+        else {
+            $content = Read-TextFileAutoEncoding -Path $File.FullName
+            $text = $content.Text
+            if ([string]::IsNullOrWhiteSpace($text)) { throw 'ファイルが空です。' }
+            $useFast = ($text.Length -ge $script:FastCoreMinChars) -and (Initialize-CwFastCore)
+            $delim = Get-CsvDelimiter -Text $text
+            $rows = ConvertFrom-CsvTextRows -Text $text -Delimiter $delim -UseFast $useFast
+            $cult = Get-CwNumberCulture -Rows $rows -Delimiter $delim -UseFast $useFast
+            $text = $null
+        }
         $style = [System.Globalization.NumberStyles]'Float, AllowThousands'
-        if ($rows.Count -lt 2) { throw 'データ行がありません (2 行未満)。' }
+        if ($rows.Count -lt 2) { throw 'データ行がありません (見出しを含めて 2 行未満です)。' }
 
         $maxCols = 0
-        foreach ($r in $rows) { if ($r.Length -gt $maxCols) { $maxCols = $r.Length } }
+        if ($useFast) { $maxCols = [CwFastCore]::MaxColumns($rows) }
+        else { foreach ($r in $rows) { if ($r.Length -gt $maxCols) { $maxCols = $r.Length } } }
 
         # ---- 時刻軸の検出: 時刻が縦 (列) に並ぶか、横 (見出し行) に並ぶかを先頭部分から判定 ----
         $sampleRows = [Math]::Min($rows.Count, 60)
@@ -1389,8 +1693,11 @@ function Read-CwCsv {
             $dataIdx = New-Object 'System.Collections.Generic.List[int]'
             $dataTimes = New-Object 'System.Collections.Generic.List[datetime]'
             $firstData = -1
-            $cells = New-Object 'System.Collections.Generic.List[string]' ($rows.Count)
-            foreach ($row in $rows) { if ($tc -lt $row.Length) { $cells.Add($row[$tc]) } else { $cells.Add('') } }
+            if ($useFast) { $cells = [CwFastCore]::GetColumn($rows, $tc) }
+            else {
+                $cells = New-Object 'System.Collections.Generic.List[string]' ($rows.Count)
+                foreach ($row in $rows) { if ($tc -lt $row.Length) { $cells.Add($row[$tc]) } else { $cells.Add('') } }
+            }
             # 見出しに "(UTC)" 等が含まれる場合、タイムゾーン表記なしの時刻に自動適用する
             $hdrScanLim = [Math]::Min($cells.Count, 15)
             for ($r = 0; $r -lt $hdrScanLim; $r++) {
@@ -1401,7 +1708,10 @@ function Read-CwCsv {
                 }
             }
             $parsedTimes = ConvertTo-CwDateTimeBulk -Texts $cells -Epoch $useEpoch
-            for ($r = 0; $r -lt $rows.Count; $r++) {
+            if ($useFast) {
+                $skippedRows += [CwFastCore]::CollectTimedRows($parsedTimes, $dataIdx, $dataTimes, [ref]$firstData)
+            }
+            for ($r = 0; -not $useFast -and $r -lt $rows.Count; $r++) {
                 $t = $parsedTimes[$r]
                 if ($null -eq $t) {
                     if ($firstData -ge 0) { $skippedRows++ }
@@ -1469,24 +1779,40 @@ function Read-CwCsv {
             $timeCount = New-Object 'int[]' $maxCols
             $distinct = @{}
             $sampleN = [Math]::Min($dataIdx.Count, 500)
-            for ($i = 0; $i -lt $sampleN; $i++) {
-                $row = $rows[$dataIdx[$i]]
-                for ($c = 0; $c -lt $row.Length; $c++) {
-                    if ($c -eq $tc) { continue }
-                    $s = $row[$c]
-                    if ($s.Length -eq 0 -or $script:RxMissingValue.IsMatch($s)) { continue }
-                    # 多系列ではここだけで数万回に達するため、数値の判定はループ内で行う。
-                    $number = $s
-                    if ($s.EndsWith('%')) { $number = $s.Substring(0, $s.Length - 1).TrimEnd() }
-                    $v = 0.0
-                    if ([double]::TryParse($number, $style, $cult, [ref]$v) -and -not [double]::IsNaN($v) -and -not [double]::IsInfinity($v)) {
-                        $numCount[$c]++
-                        continue
-                    }
+            if ($useFast) {
+                # 数値の判定は C# で行い、文字列のセルだけを下の追加判定 (時刻・単位名) に回す。
+                $textCols = [System.Collections.Generic.List[int]]::new()
+                $textValues = [System.Collections.Generic.List[string]]::new()
+                [CwFastCore]::ClassifyColumns($rows, $dataIdx, $sampleN, $tc, $cult, $numCount, $textCols, $textValues)
+                for ($i = 0; $i -lt $textCols.Count; $i++) {
+                    $c = $textCols[$i]
+                    $s = $textValues[$i]
                     $txtCount[$c]++
                     if ($null -ne (ConvertTo-CwDateTime $s)) { $timeCount[$c]++ }
                     if (-not $distinct.ContainsKey($c)) { $distinct[$c] = New-Object 'System.Collections.Generic.HashSet[string]' }
                     [void]$distinct[$c].Add($s)
+                }
+            }
+            else {
+                for ($i = 0; $i -lt $sampleN; $i++) {
+                    $row = $rows[$dataIdx[$i]]
+                    for ($c = 0; $c -lt $row.Length; $c++) {
+                        if ($c -eq $tc) { continue }
+                        $s = $row[$c]
+                        if ($s.Length -eq 0 -or $script:RxMissingValue.IsMatch($s)) { continue }
+                        # 多系列ではここだけで数万回に達するため、数値の判定はループ内で行う。
+                        $number = $s
+                        if ($s.EndsWith('%')) { $number = $s.Substring(0, $s.Length - 1).TrimEnd() }
+                        $v = 0.0
+                        if ([double]::TryParse($number, $style, $cult, [ref]$v) -and -not [double]::IsNaN($v) -and -not [double]::IsInfinity($v)) {
+                            $numCount[$c]++
+                            continue
+                        }
+                        $txtCount[$c]++
+                        if ($null -ne (ConvertTo-CwDateTime $s)) { $timeCount[$c]++ }
+                        if (-not $distinct.ContainsKey($c)) { $distinct[$c] = New-Object 'System.Collections.Generic.HashSet[string]' }
+                        [void]$distinct[$c].Add($s)
+                    }
                 }
             }
             # 判定用の他の列が時刻の表示に影響しないよう、時刻列全体の状態を復元する。
@@ -1562,9 +1888,24 @@ function Read-CwCsv {
                 if ($mixedUnits) { $keyCols.Add($unitCol) }
 
                 # キーと表示名を分離する。大文字小文字や空欄の位置、同名の値列も区別する。
+                if ($useFast) {
+                    $fParts = [System.Collections.Generic.List[string[]]]::new()
+                    $fCols = [System.Collections.Generic.List[int]]::new()
+                    $fTimes = [System.Collections.Generic.List[System.Collections.Generic.List[datetime]]]::new()
+                    $fValues = [System.Collections.Generic.List[System.Collections.Generic.List[double]]]::new()
+                    $invalidValues += [CwFastCore]::ParseLongFormat($rows, $dataIdx, $dataTimes, [int[]]$keyCols.ToArray(), [int[]]$numCols.ToArray(), $cult, $fParts, $fCols, $fTimes, $fValues)
+                    for ($x = 0; $x -lt $fParts.Count; $x++) {
+                        $parts = $fParts[$x]
+                        $nc = $fCols[$x]
+                        $b = New-CwLongSeriesBuilder -Parts $parts -NumCol $nc -NumCols $numCols -LabelColCount $labelCols.Count -Header $header -Unit $unit -MixedUnits $mixedUnits -DeclaredPeriod $declared[$nc]
+                        $b.Times = $fTimes[$x]
+                        $b.Values = $fValues[$x]
+                        $builders.Add($b)
+                    }
+                }
                 $map = [System.Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
                 $parts = [string[]]::new($keyCols.Count)
-                for ($i = 0; $i -lt $dataIdx.Count; $i++) {
+                for ($i = 0; -not $useFast -and $i -lt $dataIdx.Count; $i++) {
                     $row = $rows[$dataIdx[$i]]
                     for ($k = 0; $k -lt $keyCols.Count; $k++) {
                         $c = $keyCols[$k]
@@ -1584,16 +1925,7 @@ function Read-CwCsv {
                         $id = [string]$nc + ':' + $key
                         $b = $null
                         if (-not $map.TryGetValue($id, [ref]$b)) {
-                            $label = ($parts -join ' ').Trim()
-                            if ($numCols.Count -gt 1 -or $labelCols.Count -eq 0) {
-                                $hn = (Get-Cell $header $nc).Trim()
-                                if ($hn.Length -eq 0) { $hn = '値' + ($numCols.IndexOf($nc) + 1) }
-                                $label = ($label + ' ' + $hn).Trim()
-                            }
-                            if ($label.Length -eq 0) { $label = '値' }
-                            $seriesUnit = $unit
-                            if ($mixedUnits) { $seriesUnit = $parts[-1] }
-                            $b = New-SeriesBuilder -Label $label -Unit $seriesUnit -DeclaredPeriod $declared[$nc]
+                            $b = New-CwLongSeriesBuilder -Parts $parts -NumCol $nc -NumCols $numCols -LabelColCount $labelCols.Count -Header $header -Unit $unit -MixedUnits $mixedUnits -DeclaredPeriod $declared[$nc]
                             $map.Add($id, $b)
                             $builders.Add($b)
                         }
@@ -1686,7 +2018,10 @@ function Read-CwCsv {
                     continue
                 }
                 $b = New-SeriesBuilder -Label $label -Unit $seriesUnit
-                for ($k = 0; $k -lt $timeCols.Count; $k++) {
+                if ($useFast) {
+                    $invalidValues += [CwFastCore]::ParseRowValues($row, $timeCols, $colTimes, $cult, $b.Times, $b.Values)
+                }
+                for ($k = 0; -not $useFast -and $k -lt $timeCols.Count; $k++) {
                     $c = $timeCols[$k]
                     if ($c -ge $row.Length) { continue }
                     $s = $row[$c]
@@ -1707,28 +2042,38 @@ function Read-CwCsv {
             }
         }
 
-        if ($TimeZone -eq 'Local' -and $script:SeenZoned -and -not $script:SeenNaive) {
+        # すべての時刻の基準 (UTC からのずれ) が分かる場合だけ、夏時間をまたぐ CSV を UTC で集計し直す。
+        # -AssumeUtc 指定時はタイムゾーン表記のない時刻も UTC として変換しているため対象に含める。
+        $allZoneKnown = ($script:SeenZoned -and -not $script:SeenNaive) -or ($AssumeUtc -and ($script:SeenZoned -or $script:SeenNaive))
+        if ($TimeZone -eq 'Local' -and $allZoneKnown) {
             $localZone = [System.TimeZoneInfo]::Local
             if ($localZone.SupportsDaylightSavingTime) {
-                $offset = $null
                 $changes = $false
                 $timePoints = if ($orientation -eq 'Vertical') { $dataTimes } else { $colTimes }
-                foreach ($t in $timePoints) {
-                    if ($localZone.IsAmbiguousTime($t)) { $changes = $true; break }
-                    $nextOffset = $localZone.GetUtcOffset($t)
-                    if ($null -ne $offset -and $offset -ne $nextOffset) { $changes = $true; break }
-                    $offset = $nextOffset
+                if ($timePoints.Count -ge 2000 -and (Initialize-CwFastCore)) {
+                    $changes = [CwFastCore]::HasLocalOffsetChange($timePoints)
+                }
+                else {
+                    $offset = $null
+                    foreach ($t in $timePoints) {
+                        if ($localZone.IsAmbiguousTime($t)) { $changes = $true; break }
+                        $nextOffset = $localZone.GetUtcOffset($t)
+                        if ($null -ne $offset -and $offset -ne $nextOffset) { $changes = $true; break }
+                        $offset = $nextOffset
+                    }
                 }
                 if ($changes) {
-                    Write-Warn ('{0}: 夏時間による時刻の重複・間隔の変化を避けるため、この CSV は UTC で集計・表示します。' -f $File.Name)
+                    Write-Warn ('{0}: 夏時間の切り替えで時刻が重複したり間隔がずれたりしないよう、この CSV は UTC で集計・表示します。' -f $File.Name)
                     $TimeZone = 'UTC'
-                    return Read-CwCsv -File $File
+                    # 解析済みの行を再利用し、読み込み時の警告を重複して出さない
+                    $again = @{ Content = $content; Delimiter = $delim; Rows = $rows; Culture = $cult; UseFast = $useFast }
+                    return Read-CwCsv -File $File -Preparsed $again
                 }
             }
         }
 
         if ($incomplete -gt 0) {
-            Write-Warn ('{0}: StatusCode が Complete ではない値列が {1} 個あります。集計は取得できた点だけで、全期間の値ではありません。' -f $File.Name, $incomplete)
+            Write-Warn ('{0}: 取得が完了していない (StatusCode が Complete 以外の) 系列が {1} 個あります。統計は取得できた点だけで計算しており、時間範囲全体の値ではありません。' -f $File.Name, $incomplete)
         }
         # 複数単位のグラフに最初の系列の単位を付けると、他の系列の意味が変わってしまう。
         $units = [System.Collections.Generic.HashSet[string]]::new()
@@ -1739,17 +2084,17 @@ function Read-CwCsv {
         if ($units.Count -eq 1) { $unit = $builders[0].Unit }
         if ($units.Count -gt 1) {
             $unit = $null
-            Write-Warn ('{0}: 単位が混在するため Y 軸の単位を省略しました。系列ごとの単位は一覧で確認できます。' -f $File.Name)
+            Write-Warn ('{0}: 単位が系列ごとに異なるため、Y 軸に単位を表示していません。系列ごとの単位は一覧シートで確認できます。' -f $File.Name)
         }
         if ($builders.Count -eq 0) { throw '系列が見つかりませんでした。' }
-        if ($invalidValues -gt 0) { Write-Warn ('{0}: 数値として解析できない値を {1} 件スキップしました。' -f $File.Name, $invalidValues) }
-        if ($skippedRows -gt 0) { Write-Warn ('{0}: 時刻を解析できない行を {1} 行スキップしました。' -f $File.Name, $skippedRows) }
+        if ($invalidValues -gt 0) { Write-Warn ('{0}: 数値として読み取れない値が {1} 件あったため、集計から除外しました。' -f $File.Name, $invalidValues) }
+        if ($skippedRows -gt 0) { Write-Warn ('{0}: 時刻を読み取れない行が {1} 行あったため、読み飛ばしました。' -f $File.Name, $skippedRows) }
 
         # 系列の確定
         $series = New-Object 'System.Collections.Generic.List[object]'
         $dup = 0
         foreach ($b in $builders) { $series.Add((Complete-Series -Builder $b -DuplicateCount ([ref]$dup))) }
-        if ($dup -gt 0) { Write-Warn ('{0}: 同じ時刻のデータが {1} 件重複していたため、後の値を採用しました。' -f $File.Name, $dup) }
+        if ($dup -gt 0) { Write-Warn ('{0}: 同じ系列で時刻が重複するデータが {1} 件あったため、CSV で後にある値を採用しました。' -f $File.Name, $dup) }
 
         # 単一系列では、値が空欄の時刻も間隔の根拠になる。
         # 複数系列でも、エラー数のように極端にまばら (繰り返し間隔なし) な系列は、
@@ -1776,7 +2121,7 @@ function Read-CwCsv {
         }
         $withData = @($series | Where-Object { $_.Count -gt 0 })
         if ($withData.Count -eq 0) { throw '数値データがありません。' }
-        foreach ($s in $series) { if ($s.Count -eq 0) { Write-Warn ('{0}: 系列「{1}」にはデータがありません。' -f $File.Name, $s.Label) } }
+        foreach ($s in $series) { if ($s.Count -eq 0) { Write-Warn ('{0}: 系列「{1}」には数値データが 1 件もありません。' -f $File.Name, $s.Label) } }
 
         $start = $withData[0].FirstTime
         $end = $withData[0].LastTime
@@ -1790,9 +2135,7 @@ function Read-CwCsv {
         }
 
         # 表題: ファイル名 (先頭の並び順用番号「01_」などは除く)
-        $baseName = [System.IO.Path]::GetFileNameWithoutExtension($File.Name)
-        $title = ($baseName -replace '^\d+[_\-\s\.]+', '').Trim()
-        if ($title.Length -eq 0) { $title = $baseName }
+        $title = Get-CwTitleFromFileName -FileName $File.Name
 
         return [pscustomobject]@{
             File       = $File
@@ -1804,7 +2147,7 @@ function Read-CwCsv {
             Unit       = $unit
             Meta       = $meta
             IncompleteColumns = $incomplete
-            TzLabel    = (Get-TimeZoneLabel)
+            TzLabel    = (Get-TimeZoneLabel -SampleTime $start)
             Period     = [double]$period
             Start      = [datetime]$start
             End        = [datetime]$end
@@ -2235,7 +2578,7 @@ function Add-CwChart {
         $mainLimit = [Math]::Min($pending.Count, 255)
         $markLimit = [Math]::Min($markWanted, 255 - $mainLimit)
         if (($pending.Count + $markWanted) -gt 255 -and -not $SuppressWarnings) {
-            Write-Warn ('{0}: Excel のグラフは 255 系列までです。超えた系列、または孤立点のマーカーは表示しません。' -f $Dataset.File.Name)
+            Write-Warn ('{0}: Excel のグラフに表示できるのは 255 系列までのため、上限を超えた系列と孤立点のマーカーは表示していません。' -f $Dataset.File.Name)
         }
         $minV = $null; $maxV = $null
         $added = New-Object 'System.Collections.Generic.List[object]'
@@ -2283,7 +2626,7 @@ function Add-CwChart {
         $ticks = [int][Math]::Max(3.0, [Math]::Min(8.0, [Math]::Floor(($Height - 90.0) / 38.0)))
         $vs = Get-ValueAxisSpec -Min ([double]$minV) -Max ([double]$maxV) -Ticks $ticks
         if ($vs.DataOutside -and -not $SuppressWarnings) {
-            Write-Warn ('{0}: データが固定した Y 軸の範囲 ({1} ～ {2}) の外にあるため、このグラフでは表示されません。-YAxisMin / -YAxisMax の指定を確認してください。' -f $Dataset.File.Name, $vs.Min, $vs.Max)
+            Write-Warn ('{0}: データの一部が、固定した Y 軸の範囲 ({1} ～ {2}) の外にあるため表示されません。-YAxisMin / -YAxisMax の指定を確認してください。' -f $Dataset.File.Name, $vs.Min, $vs.Max)
         }
         $ay = $ch.Axes($xl.Value)
         Set-AxisMinMax -Axis $ay -Min ([double]$vs.Min) -Max ([double]$vs.Max)
@@ -2373,7 +2716,11 @@ function Add-DashboardJumpLink {
         $shp.Placement = 2
         $shp.Fill.Visible = 0
         $shp.Line.Visible = 0
-        try { $shp.ControlFormat.PrintObject = $false } catch { }
+        # テキストボックスの「オブジェクトを印刷する」は DrawingObject 側の設定。
+        # ControlFormat はフォーム コントロール用で、テキストボックスでは失敗することがある。
+        $printOff = $false
+        try { $shp.DrawingObject.PrintObject = $false; $printOff = $true } catch { }
+        if (-not $printOff) { try { $shp.ControlFormat.PrintObject = $false } catch { } }
         $tf = $shp.TextFrame2
         $tf.MarginLeft = 0; $tf.MarginRight = 0; $tf.MarginTop = 0; $tf.MarginBottom = 0
         $tf.TextRange.Text = '詳細 ↗'
@@ -2498,12 +2845,20 @@ function Add-DataSheet {
     Set-FontStyle -Font $ws.Cells(1, 1).Font -Size 14 -HexColor $script:ColorTitle -Bold $true
     $periodLabel = Format-Duration $Dataset.Period
     $seenPeriod = New-Object 'System.Collections.Generic.HashSet[double]'
-    foreach ($s in $Dataset.Series) { if ($s.Period -gt 0) { [void]$seenPeriod.Add([double]$s.Period) } }
-    if ($seenPeriod.Count -gt 1) { $periodLabel = '系列ごと' }
-    $info = 'ファイル: {0}　／　期間: {1} ～ {2}　／　間隔 (CSV 指定を優先): {3}　／　系列数: {4}　／　タイムゾーン: {5}' -f `
+    $fromCsv = 0
+    foreach ($s in $Dataset.Series) {
+        if ($s.Period -gt 0) {
+            [void]$seenPeriod.Add([double]$s.Period)
+            if ($s.PeriodFromCsv) { $fromCsv++ }
+        }
+    }
+    if ($seenPeriod.Count -gt 1) { $periodLabel = '系列ごとに異なる (下の統計表を参照)' }
+    elseif ($seenPeriod.Count -eq 1 -and $fromCsv -eq 0) { $periodLabel += ' (時刻から推定)' }
+    elseif ($seenPeriod.Count -eq 1) { $periodLabel += ' (CSV の Period)' }
+    $info = 'ファイル: {0}　／　時間範囲: {1} ～ {2}　／　データ間隔: {3}　／　系列数: {4}　／　タイムゾーン: {5}' -f `
         $Dataset.File.Name, (Format-DateText $Dataset.Start $Dataset.HasSeconds), (Format-DateText $Dataset.End $Dataset.HasSeconds),
         $periodLabel, $nS, $Dataset.TzLabel
-    if ($Dataset.IncompleteColumns -gt 0) { $info += ' ／ 注意: 不完全な取得を含みます（取得できた点のみ集計）。' }
+    if ($Dataset.IncompleteColumns -gt 0) { $info += '　／　注意: 取得が完了していない系列を含みます (統計は取得できた点だけで計算)' }
     $ws.Cells(2, 1).Value2 = [string](ConvertTo-CellText $info)
     Set-FontStyle -Font $ws.Cells(2, 1).Font -Size 9 -HexColor $script:ColorText
     [void]$ws.Hyperlinks.Add($ws.Cells(3, 1), '', ((Get-SheetRef $DashboardName) + '!A1'), 'ダッシュボードへ移動', '« ダッシュボード')
@@ -2545,7 +2900,7 @@ function Add-DataSheet {
     # ---- 統計表の列幅 (グラフ作成前に設定してグラフの大きさを保つ) ----
     $sc = $nS + 3
     $peakW = [double]$(if ($Dataset.HasSeconds) { 20 } else { 17 })
-    $widths = @(30, 10, 12, 12, $peakW, 12, 14, 12, 10)
+    $widths = @(30, 10, 12, 12, $peakW, 12, 14, 12, 12)
     for ($k = 0; $k -lt $widths.Count; $k++) { $ws.Columns($sc + $k).ColumnWidth = [double]$widths[$k] }
 
     # ---- 拡大グラフ (表の右側) ----
@@ -2562,7 +2917,7 @@ function Add-DataSheet {
     while ($r -gt ($headTop + 1) -and $ws.Cells($r - 1, 1).Top -ge ($chartTop + $chartH + 12)) { $r-- }
     while ($ws.Cells($r, 1).Top -lt ($chartTop + $chartH + 12)) { $r++ }
     $st = New-Object 'object[,]' ($nS + 1), 9
-    $heads = @('系列', 'データ点数', '最小', '最大', '最大発生日時', '平均', '合計', '最新値', '間隔')
+    $heads = @('系列', 'データ点数', '最小', '最大', '最大発生日時', '平均', '合計', '最新値', 'データ間隔')
     for ($k = 0; $k -lt 9; $k++) { $st[0, $k] = $heads[$k] }
     for ($j = 0; $j -lt $nS; $j++) {
         $s = $Dataset.Series[$j]
@@ -2596,7 +2951,7 @@ function Add-DataSheet {
     }
     $ws.Range($ws.Cells($r + 1, $sc), $ws.Cells($r + $nS, $sc)).WrapText = $true
     $note = $r + $nS + 1
-    $ws.Cells($note, $sc).Value2 = '※ 統計はグラフ上のデータ点 (CSV の値) から計算しています。'
+    $ws.Cells($note, $sc).Value2 = '※ 統計はグラフ上のデータ点 (CSV の値) から計算した参考値です。CloudWatch の統計 (Average・Sum など) を計算し直したものではありません。'
     Set-FontStyle -Font $ws.Cells($note, $sc).Font -Size 9 -HexColor $script:ColorText
 
     # ---- CSV 先頭のメタ情報 ----
@@ -2634,7 +2989,7 @@ function Write-SummarySheet {
     $Sheet.Cells(2, 1).Value2 = 'グラフ名をクリックすると各グラフのシートへ移動します。統計は CSV の値 (グラフ上のデータ点) から計算しています。'
     Set-FontStyle -Font $Sheet.Cells(2, 1).Font -Size 9 -HexColor $script:ColorText
 
-    $heads = @('No', 'グラフ', '系列', 'データ点数', '最小', '最大', '最大発生日時', '平均', '合計', '最新値', '開始日時', '終了日時', '間隔', '単位', 'CSV ファイル', 'CSV の形式')
+    $heads = @('No', 'グラフ', '系列', 'データ点数', '最小', '最大', '最大発生日時', '平均', '合計', '最新値', '開始日時', '終了日時', 'データ間隔', '単位', 'CSV ファイル', 'CSV の形式')
     $nC = $heads.Count
     $top = 4
     $arr = New-Object 'object[,]' ($Rows.Count + 1), $nC
@@ -2669,10 +3024,10 @@ function Write-SummarySheet {
     }
     foreach ($lnk in $Links) {
         $cell = $Sheet.Cells($top + 1 + $lnk.RowIndex, 2)
-        [void]$Sheet.Hyperlinks.Add($cell, '', ((Get-SheetRef $lnk.SheetName) + '!A1'), 'シートへ移動', [System.Reflection.Missing]::Value)
+        [void]$Sheet.Hyperlinks.Add($cell, '', ((Get-SheetRef $lnk.SheetName) + '!A1'), 'このグラフのシートへ移動', [System.Reflection.Missing]::Value)
     }
     $dateWidth = $(if ($anySec) { 20 } else { 17 })
-    $widths = @(7, 30, 34, 11, 12, 12, $dateWidth, 12, 14, 12, $dateWidth, $dateWidth, 10, 10, 34, 26)
+    $widths = @(7, 30, 34, 11, 12, 12, $dateWidth, 12, 14, 12, $dateWidth, $dateWidth, 12, 10, 34, 26)
     for ($k = 0; $k -lt $nC; $k++) { $Sheet.Columns($k + 1).ColumnWidth = [double]$widths[$k] }
     $Sheet.Range($Sheet.Cells($top + 1, 2), $Sheet.Cells($last, 3)).WrapText = $true
     [void]$rng.AutoFilter()
@@ -2851,7 +3206,7 @@ function Show-InputDialog {
     $grp.Controls.AddRange(@($lblTz, $cmbTz, $lblCpr, $numCpr, $chkAssumeUtc, $chkRecurse, $lblY, $lblYMin, $txtYMin, $lblYMax, $txtYMax, $lblTitle, $txtTitle))
 
     $btnCheck = New-Object System.Windows.Forms.Button
-    $btnCheck.Text = 'CSV のみ事前確認'
+    $btnCheck.Text = 'CSV の内容だけ確認'
     $btnCheck.Location = New-Object System.Drawing.Point(16, 310)
     $btnCheck.Size = New-Object System.Drawing.Size(145, 30)
 
@@ -3076,7 +3431,7 @@ function Publish-ExcelFile {
                 try { [IO.File]::Delete($SavedPath) }
                 catch { Write-Warn ('保存は完了しましたが、一時ファイルを削除できません: {0}' -f $SavedPath) }
             }
-            if ($target -ne $OutputFile) { Write-Warn ('同名のファイルを残し、連番を付けて保存しました: {0}' -f $target) }
+            if ($target -ne $OutputFile) { Write-Warn ('同じ名前のファイルがあるため、既存のファイルは残して連番を付けた名前で保存しました: {0}' -f $target) }
             return $target
         }
         throw '同名の出力ファイルが多すぎます。別の出力名を指定してください。'
@@ -3147,7 +3502,7 @@ function Invoke-Main {
                 $datasets.Add($ds)
                 $pts = 0
                 foreach ($s in $ds.Series) { $pts += $s.Count }
-                Write-Info ('OK  {0}  (系列 {1} / データ点 {2} / {3} ～ {4} / 間隔 {5})' -f $f.Name, $ds.Series.Count, $pts,
+                Write-Info ('OK  {0}  (系列 {1} / データ点 {2} / {3} ～ {4} / データ間隔 {5})' -f $f.Name, $ds.Series.Count, $pts,
                     (Format-DateText $ds.Start $ds.HasSeconds), (Format-DateText $ds.End $ds.HasSeconds), (Format-Duration $ds.Period))
             }
             catch {
@@ -3158,7 +3513,7 @@ function Invoke-Main {
         if ($datasets.Count -eq 0) { throw (New-Object System.ApplicationException 'グラフにできる CSV がありませんでした。') }
 
         if ($CheckOnly) {
-            Write-Step ('CSV の確認が完了しました。成功 {0} 件、スキップ {1} 件、警告 {2} 件。Excel ブックは作成していません。' -f $datasets.Count, $skipped, $script:Warnings.Count)
+            Write-Step ('CSV の確認が完了しました。読み込めた CSV {0} 件、スキップ {1} 件、警告 {2} 件です。Excel ブックは作成していません。' -f $datasets.Count, $skipped, $script:Warnings.Count)
             $script:ExitCode = $(if ($script:Warnings.Count -gt 0) { 2 } else { 0 })
             return
         }
@@ -3228,14 +3583,14 @@ function Invoke-Main {
         }
         $dash.Cells(1, 1).Value2 = [string](ConvertTo-CellText $ReportTitle)
         Set-FontStyle -Font $dash.Cells(1, 1).Font -Size 16 -HexColor $script:ColorTitle -Bold $true
-        $headText = '期間: {0}　／　タイムゾーン: {1}　／　グラフ数: {2}　／　作成日時: {3}' -f `
+        $headText = '時間範囲: {0}　／　タイムゾーン: {1}　／　グラフ数: {2}　／　作成日時: {3}' -f `
             $spanText, $tzText, $datasets.Count, (Get-Date).ToString('yyyy/MM/dd HH:mm')
         $dash.Cells(2, 1).Value2 = [string](ConvertTo-CellText $headText)
         Set-FontStyle -Font $dash.Cells(2, 1).Font -Size 9 -HexColor $script:ColorText
         $dash.Cells(3, 1).Value2 = [string](ConvertTo-CellText ('元データ: {0}' -f $resolved.BaseFolder))
         Set-FontStyle -Font $dash.Cells(3, 1).Font -Size 9 -HexColor $script:ColorText
         [void]$dash.Hyperlinks.Add($dash.Cells(4, 1), '', ((Get-SheetRef $summaryName) + '!A1'), 'グラフと系列の一覧へ移動', '一覧へ »')
-        [void]$summary.Hyperlinks.Add($summary.Cells(3, 1), '', ((Get-SheetRef $dashName) + '!A1'), 'ダッシュボードへ移動', '« 戻る')
+        [void]$summary.Hyperlinks.Add($summary.Cells(3, 1), '', ((Get-SheetRef $dashName) + '!A1'), 'ダッシュボードへ移動', '« ダッシュボード')
         $dashTop = $dash.Cells(5, 1).Top
         $margin = 10.0
         $gap = 12.0
