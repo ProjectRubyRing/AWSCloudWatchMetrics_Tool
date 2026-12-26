@@ -28,7 +28,16 @@ $work = Join-Path $PSScriptRoot ('run-' + [guid]::NewGuid().ToString('N'))
 [void](New-Item -ItemType Directory -Path $work)
 $testFile = Join-Path $work '01_検証用.csv'
 $samples = Join-Path $root 'sample'
+$convert = $null
 try {
+    if ($WithExcel) {
+        # 実際の Excel での変換は時間がかかるため、他のテストと並行して進めておき、最後に結果を検査する
+        $report = Join-Path $work 'sample.xlsx'
+        $convertLog = Join-Path $work 'convert.log'
+        $convert = Start-Process powershell.exe -PassThru -WindowStyle Hidden -RedirectStandardOutput $convertLog -ArgumentList (
+            '-NoProfile -ExecutionPolicy Bypass -STA -File "{0}" "{1}" -OutputPath "{2}" -NoOpen' -f $converter, $samples, $report)
+        $null = $convert.Handle   # 終了コードを後から取得できるようにする
+    }
     $inputFiles = Resolve-InputCsvFiles -Paths @($samples, $samples)
     Assert-Equal $inputFiles.Files.Count 4 '重複した入力パス'
     $datasets = foreach ($file in $inputFiles.Files) { Read-CwCsv -File $file }
@@ -175,7 +184,7 @@ Label,"a,b",b
     $ds = Read-TestCsv "Timestamp (JST),CPU`n2026/12/01 09:00:00,10`n2026/12/01 09:05:00,25"
     Assert-Equal $ds.Start ([datetime]'2026-12-01T00:00:00') '見出し (JST) から UTC へ変換'
     Assert-Equal $ds.TzLabel 'UTC' '見出しタイムゾーンを認識したラベル'
-    Assert-Equal $ds.Series[0].MaxTime ([datetime]'2026-12-01T00:05:00') '最大発生日時 (MaxTime) を記録'
+    Assert-Equal $ds.Series[0].MaxTime ([datetime]'2026-12-01T00:05:00') '最大値の日時 (MaxTime) を記録'
 
     # CloudWatch の複数メタ情報行 (Id / Label / Unit / Timestamp) から系列名と単位を取得
     $ds = Read-TestCsv "Id,m1,m2`nLabel,web-1 CPU,web-2 CPU`nUnit,Percent,Percent`n2026-01-01T00:00:00Z,12.3,45.6"
@@ -385,7 +394,9 @@ Timestamp,,
         $off = [TimeZoneInfo]::Local.GetUtcOffset($localStart)
         $sign = if ($off.Ticks -lt 0) { '-' } else { '+' }
         $abs = $off.Duration()
-        $expectLabel = 'UTC{0}{1:00}:{2:00} (PC のローカル時刻)' -f $sign, [int][Math]::Floor($abs.TotalHours), $abs.Minutes
+        $offsetText = 'UTC{0}{1:00}:{2:00}' -f $sign, [int][Math]::Floor($abs.TotalHours), $abs.Minutes
+        $inJapan = [TimeZoneInfo]::Local.Id -in 'Tokyo Standard Time', 'Asia/Tokyo', 'Japan'
+        $expectLabel = $(if ($inJapan) { "日本時間 ($offsetText)" } else { "$offsetText (PC のローカル時刻)" })
         Assert-Equal $ds.TzLabel $expectLabel 'データ時刻の UTC オフセットを表示'
     }
     finally { $TimeZone = $savedZone }
@@ -452,24 +463,242 @@ Timestamp,,
         $hdr = (0..99 | ForEach-Object { $t0.AddMinutes(5 * $_).ToString('yyyy-MM-ddTHH:mm:ssZ') }) -join ';'
         $cases.Add("Label;Unit;$hdr`nr1;Bytes;" + ((0..99 | ForEach-Object { '{0},25' -f $_ }) -join ';') + "`nUnit;;" + ((0..99 | ForEach-Object { 'Bytes' }) -join ';'))
         $cases.Add("Id,m1,m2`nStatusCode,Complete,PartialData`nLabel,x,y`nPeriod,300,60`nTimestamp,,`n" + ((0..50 | ForEach-Object { '{0:yyyy-MM-ddTHH:mm:ssZ},{1},' -f $t0.AddMinutes(5 * $_), $_ }) -join "`n") + "`n`"broken`"x,1`n`"multi`nline`",2")
+        # 日時の書式がいろいろな CSV (日/月/年、午前・午後、英語の月名、タイムゾーン表記)
+        $cases.Add("日時（日本時間）,v`n" + ((0..199 | ForEach-Object { '{0},{1}' -f $t0.AddHours($_).ToString('dd/MM/yyyy HH:mm', [Globalization.CultureInfo]::InvariantCulture), $_ }) -join "`n"))
+        $cases.Add("Timestamp,v`n2026/12/1 午前 9:00,1`n2026/12/1 1:05 PM,2`nDec 1 2026 14:00:00 GMT+0900,3`n2026-12-01 15:00 JST,4`n01-Dec-2026 07:30 (UTC),5`n2026年12月1日 午後5時10分,6`n2026-13-01 00:00,7")
         $saved = $script:FastCoreMinChars
         try {
             foreach ($csv in $cases) {
-                $prints = foreach ($limit in 0, [int]::MaxValue) {
-                    $script:FastCoreMinChars = $limit
+                # 1 回目は C# の高速処理、2 回目は C# を使えない環境 (AppLocker など) と同じ PowerShell だけの処理
+                $prints = foreach ($fast in $true, $false) {
+                    $script:FastCoreMinChars = $(if ($fast) { 0 } else { [int]::MaxValue })
+                    $script:FastCoreState = $(if ($fast) { 1 } else { -1 })
                     $ds = Read-TestCsv $csv
                     (Get-DatasetFingerprint $ds) + '#' + ($script:Warnings -join '/')
                 }
                 Assert-Equal $prints[0] $prints[1] ('高速経路と従来経路の集計結果が一致 ({0})' -f $csv.Substring(0, 20))
             }
         }
-        finally { $script:FastCoreMinChars = $saved }
+        finally { $script:FastCoreMinChars = $saved; $script:FastCoreState = 1 }
+    }
+
+    # ---- 2026-12 第 2 回見直しで追加した回帰テスト ----
+
+    # C# の高速処理がコンパイルできなくなると、処理は従来の経路で動き続けるため気付けない。明示的に確認する
+    if ($env:OS -eq 'Windows_NT' -or $PSVersionTable.PSVersion.Major -ge 6) { Assert-Equal (Initialize-CwFastCore) $true 'C# の高速処理をコンパイルできる' }
+
+    # Excel のシート名: 全角の禁止文字、先頭・末尾の引用符、予約名、全角・半角だけが違う名前
+    $used = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    Assert-Equal (Get-UniqueSheetName -Name 'CPU使用率（本番／検証）：1？' -Used $used) 'CPU使用率（本番_検証）_1_' '全角の禁止文字を置換'
+    $curly = [string][char]0x2019
+    Assert-Equal (Get-UniqueSheetName -Name ($curly + '引用' + $curly) -Used $used) '引用' '先頭・末尾の曲線の引用符を除去'
+    Assert-Equal (Get-UniqueSheetName -Name '履歴' -Used $used) '履歴_' '日本語版の予約名を避ける'
+    Assert-Equal (Get-UniqueSheetName -Name 'ABC' -Used $used) 'ABC' '半角の名前'
+    $wideAbc = -join [char[]](0xFF21, 0xFF22, 0xFF23)
+    Assert-Equal (Get-UniqueSheetName -Name $wideAbc -Used $used) ($wideAbc + '(2)') '全角・半角だけが違う名前は重複として扱う'
+
+    # Excel などが書き込み可能な状態で開いている CSV も読み込める
+    [IO.File]::WriteAllText($testFile, "Timestamp,Value`n2026-01-01,7")
+    $holder = [IO.FileStream]::new($testFile, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read)
+    try { Assert-Equal (Read-CwCsv -File (Get-Item -LiteralPath $testFile)).Series[0].Last 7 '他のプログラムが開いている CSV' }
+    finally { $holder.Dispose() }
+
+    # 日/月/年: 13 日が 1,000 行より後に現れる場合と、すべての日付がどちらとも読める場合
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $day = [datetime]'2026-12-11'
+    foreach ($state in 1, -1) {
+        $script:FastCoreState = $state
+        $ds = Read-TestCsv ("Timestamp,Value`n" + ((0..3000 | ForEach-Object { $day.AddMinutes($_).ToString('dd/MM/yyyy HH:mm', $inv) + ',1' }) -join "`n"))
+        Assert-Equal $ds.Start $day '1,000 行より後の 13 日から 日/月/年 と判定'
+        Assert-Equal $ds.Period 60 '日/月/年 の測定間隔'
+        $ds = Read-TestCsv ("Timestamp,Value`n" + ((0..71 | ForEach-Object { ([datetime]'2026-12-01').AddHours($_).ToString('dd/MM/yyyy HH:mm', $inv) + ',1' }) -join "`n"))
+        Assert-Equal $ds.End ([datetime]'2026-12-03T23:00:00') '連続する日付から 日/月/年 と判定'
+        $ds = Read-TestCsv ("Timestamp,Value`n" + ((0..71 | ForEach-Object { ([datetime]'2026-12-01').AddHours($_).ToString('MM/dd/yyyy HH:mm', $inv) + ',1' }) -join "`n"))
+        Assert-Equal $ds.End ([datetime]'2026-12-03T23:00:00') '連続する日付から 月/日/年 と判定'
+    }
+    $script:FastCoreState = 0
+
+    # タイムゾーンの表記
+    $ds = Read-TestCsv "タイムスタンプ（UTC）,CPU`n2026/12/01 09:00,1"
+    Assert-Equal $ds.TzLabel 'UTC' '全角カッコの見出し'
+    $ds = Read-TestCsv "Date (JST),CPU`n2026/12/01 09:00,1"
+    Assert-Equal $ds.Start ([datetime]'2026-12-01T00:00:00') '見出し Date (JST)'
+    $ds = Read-TestCsv "Timestamp,CPU`n2026-12-01 09:00 JST,1`n2026-12-01 09:05 (UTC+09:00),2"
+    Assert-Equal $ds.Start ([datetime]'2026-12-01T00:00:00') '時刻の後ろの JST'
+    Assert-Equal $ds.End ([datetime]'2026-12-01T00:05:00') '時刻の後ろのカッコ付き UTC+09:00'
+    $ds = Read-TestCsv "Date,Timestamp,Value`n2026-12-01,2026-12-01T09:00:00Z,1`n2026-12-01,2026-12-01T09:05:00Z,2"
+    Assert-Equal $ds.Period 300 '日付だけの列より Timestamp 列を優先'
+
+    # 0 で始まらない 3 桁以上の数字 + 空白は、並び順用番号ではなく名前の一部
+    Assert-Equal (Get-CwTitleFromFileName '500 エラー数.csv') '500 エラー数' 'HTTP ステータスコードを残す'
+    Assert-Equal (Get-CwTitleFromFileName '010 CPU.csv') 'CPU' '0 で始まる番号は除く'
+    Assert-Equal (Get-CwTitleFromFileName '12 CPU.csv') 'CPU' '2 桁の番号は除く'
+
+    # 統計表の書式と列幅: 桁の多い平均が ##### にならない
+    $wide = [pscustomobject]@{ IsInteger = $true; MaxAbs = 46760997.0; Avg = 21995060.0942 }
+    Assert-Equal (Get-ValueNumberFormat -Series $wide -ForAverage) '#,##0.0' '大きな平均の小数は 1 桁'
+    Assert-Equal (Get-NumberColumnWidth -Minimum 12 -Values @($wide.Avg) -Formats @('#,##0.0')) 14 '平均の列幅'
+    Assert-Equal (Get-NumberColumnWidth -Minimum 12 -Values @($null, 5) -Formats @('', '#,##0')) 12 '短い値は既定の列幅'
+    Assert-Equal (28.375).ToString((Get-ValueNumberFormat -Series $errors -ForAverage), $inv) '28.375' '小さな平均は小数 3 桁まで表示'
+
+    # X 軸: 次の目盛まで大きく空く場合はデータの終わりで止め、目盛ちょうどの場合は最後の目盛を残す
+    $axis = Get-TimeAxisSpec -Start ([datetime]'2026-12-11T15:00:00') -End ([datetime]'2026-12-12T14:55:00') -PlotWidth 460 -Period 300
+    Assert-Equal ([datetime]::FromOADate($axis.Max).ToString('HH:mm')) '14:55' '右側に大きな余白を作らない'
+    $axis = Get-TimeAxisSpec -Start ([datetime]'2026-12-12T00:00:00') -End ([datetime]'2026-12-12T23:55:00') -PlotWidth 460 -Period 300
+    Assert-Equal ([datetime]::FromOADate($axis.Max).ToString('MM/dd HH:mm')) '12/13 00:00' '1 区間分の余白なら次の目盛まで広げる'
+    Assert-Equal (($axis.Max - $axis.Min) / $axis.Unit -ge 8) $true '計算誤差で最後の目盛が欠けない'
+
+    # 改ページ: 1 ページに収まる段数ごとに入れる (A4 横、1 行 2 グラフ、既定の大きさ)
+    $page = @{ HeaderHeight = 69; Pitch = 292; Gap = 12; ContentWidth = 1112; PageWidth = 769.9; PageHeight = 523.3 }
+    Assert-Equal ((Get-DashboardPageBreak -Lines 2 @page) -join ',') '' '1 ページに収まる場合は改ページしない'
+    Assert-Equal ((Get-DashboardPageBreak -Lines 7 @page) -join ',') '2,4,6' '2 段ごとに改ページ'
+    $page.Pitch = 1212
+    Assert-Equal ((Get-DashboardPageBreak -Lines 3 @page) -join ',') '1,2' '1 段がページより高い場合も無限に繰り返さない'
+
+    # 同じタイトルのグラフを見分けられるようにする
+    $tree = Join-Path $work 'tree'
+    foreach ($sub in 'web', 'db') { [void][IO.Directory]::CreateDirectory((Join-Path $tree $sub)); [IO.File]::WriteAllText((Join-Path (Join-Path $tree $sub) 'CPU.csv'), "Timestamp,v`n2026-01-01,1") }
+    [IO.File]::WriteAllText((Join-Path $tree '01_Disk.csv'), "Timestamp,v`n2026-01-01,1")
+    [IO.File]::WriteAllText((Join-Path $tree '02_Disk.csv'), "Timestamp,v`n2026-01-01,1")
+    try {
+        $Recurse = $true
+        $found = Resolve-InputCsvFiles -Paths @($tree)
+        $list = [Collections.Generic.List[object]]::new()
+        foreach ($f in $found.Files) { $script:CurrentFileName = Get-DisplayFileName -File $f -BaseFolder $found.BaseFolder; $list.Add((Read-CwCsv -File $f)) }
+        Resolve-DuplicateTitle -Datasets $list
+        Assert-Equal (($list.Title | Sort-Object) -join '|') (('01_Disk', '02_Disk', 'CPU (db)', 'CPU (web)' | Sort-Object) -join '|') '同名のグラフをフォルダー名・番号で区別'
+        Assert-Equal (@($list | Where-Object { $_.Title -eq 'CPU (web)' })[0].DisplayName) (Join-Path 'web' 'CPU.csv') 'サブフォルダーからの相対パスを表示'
+        Assert-Equal (Resolve-InputCsvFiles -Paths @($tree, $samples)).FolderCount 2 '複数の入力フォルダーを数える'
+    }
+    finally { $Recurse = $false; $script:CurrentFileName = ''; Remove-Item -LiteralPath $tree -Recurse -Force }
+
+    # 引用符を含む行の分割と日時の解析: C# と PowerShell の結果が一致する
+    if (Initialize-CwFastCore) {
+        $rnd = [Random]::new(20261226)
+        $chars = [char[]]@('a', '"', ',', ';', ' ', '1')
+        for ($n = 0; $n -lt 400; $n++) {
+            $line = -join (0..$rnd.Next(0, 18) | ForEach-Object { $chars[$rnd.Next($chars.Length)] })
+            $a = [CwFastCore]::SplitLine($line, [char]',') -join [char]1
+            $b = (Split-DelimitedLine -Line $line -Delimiter ',') -join [char]1
+            if ($a -cne $b) { throw ('行の分割が C# と PowerShell で異なります: [{0}]' -f $line) }
+        }
+        $formats = 'M/d/yyyy h:mm tt', 'dd/MM/yyyy HH:mm:ss', 'yyyy.MM.dd HH:mm', 'MMM d, yyyy, h:mm:ss tt', 'dd-MMM-yyyy HH:mm', 'yyyy年M月d日 H時mm分', 'yyyy-MM-dd HH:mm:ss.fff', 'yyyy/M/d H:mm', 'yyyy-MM-dd'
+        $suffixes = '', '', 'Z', ' UTC', ' JST', ' (JST)', ' GMT+0900', '+05:30', ' -03', ' +15:00', ' XYZ'
+        $texts = [Collections.Generic.List[string]]::new()
+        for ($n = 0; $n -lt 220; $n++) {
+            $when = ([datetime]'2026-01-01').AddSeconds($rnd.Next(0, 63072000))
+            $text = $when.ToString($formats[$rnd.Next($formats.Length)], $inv) + $suffixes[$rnd.Next($suffixes.Length)]
+            if ($n % 17 -eq 0) { $text = $text.Replace('2', '9') }   # 不正な日付も混ぜる
+            $texts.Add($text)
+        }
+        $texts.Add('2026/12/01 24:00:00'); $texts.Add('2026-12-01T24:00:01Z'); $texts.Add('1960-01-01'); $texts.Add('  '); $texts.Add('2026/12/1 午後 13:00')
+        $savedZone = $TimeZone; $savedAssume = $AssumeUtc
+        try {
+            foreach ($zone in 'Local', 'UTC', 'AsIs') { foreach ($assume in $false, $true) { foreach ($header in $null, 540) {
+                $TimeZone = $zone; $AssumeUtc = $assume
+                $prints = foreach ($state in 1, -1) {
+                    $script:FastCoreState = $state; $script:HeaderOffsetMinutes = $header; $script:SeenZoned = $false; $script:SeenNaive = $false
+                    $parsed = ConvertTo-CwDateTimeBulk -Texts $texts -Epoch $false
+                    (($parsed | ForEach-Object { if ($null -eq $_) { '-' } else { $_.Ticks } }) -join ',') + $script:SeenZoned + $script:SeenNaive
+                }
+                if ($prints[0] -cne $prints[1]) { throw ('日時の解析が C# と PowerShell で異なります ({0} / AssumeUtc={1} / 見出し={2})' -f $zone, $assume, $header) }
+                $script:Checks++
+            } } }
+        }
+        finally { $TimeZone = $savedZone; $AssumeUtc = $savedAssume; $script:FastCoreState = 1; $script:HeaderOffsetMinutes = $null }
+    }
+
+    # 時刻の列を共有したグラフ用データが、系列ごとに書いた場合と同じ線・同じ孤立点になること
+    function New-MockSheet {
+        $mock = [pscustomobject]@{ Name = 'グラフ用データ'; Ranges = [Collections.Generic.List[object]]::new() }
+        $mock | Add-Member ScriptMethod Cells { param($Row, $Column) return "$Row,$Column" }
+        $mock | Add-Member ScriptMethod Range { param($From, $To) $r = [pscustomobject]@{ From = $From; To = $To; Value2 = $null; NumberFormat = '' }; $this.Ranges.Add($r); return $r }
+        return $mock
+    }
+    # 空欄で区切られた「つながった点の並び」を文字列にする
+    function Get-LineRun {
+        param($Array, [int]$XCol, [int]$YCol)
+        $runs = [Collections.Generic.List[string]]::new(); $cur = @()
+        for ($i = 1; $i -lt $Array.GetLength(0); $i++) {
+            if ($null -eq $Array[$i, $YCol]) { if ($cur.Count) { $runs.Add($cur -join ' ') }; $cur = @() }
+            else { $cur += ('{0:0.000000}={1}' -f $Array[$i, $XCol], $Array[$i, $YCol]) }
+        }
+        if ($cur.Count) { $runs.Add($cur -join ' ') }
+        return ($runs -join ' / ')
+    }
+    function New-MockSeries {
+        param([string]$Label, [int[]]$Minutes, [double]$Period)
+        $times = [datetime[]]@($Minutes | ForEach-Object { ([datetime]'2026-12-01').AddMinutes($_) })
+        return [pscustomobject]@{ Label = $Label; Times = $times; Values = [double[]]@($Minutes | ForEach-Object { $_ + 0.5 }); Count = $times.Length; Period = $Period }
+    }
+    $rnd = [Random]::new(99)
+    $sharedSeries = 0; $ownSeries = 0
+    foreach ($state in -1, 1) {
+        $script:FastCoreState = $state
+        for ($n = 0; $n -lt 16; $n++) {
+            $list = [Collections.Generic.List[object]]::new()
+            for ($j = 0; $j -lt $rnd.Next(1, 6); $j++) {
+                $step = @(5, 5, 5, 1, 15)[$rnd.Next(5)]; $phase = @(0, 0, 0, 2)[$rnd.Next(4)]; $keep = @(100, 90, 50, 8)[$rnd.Next(4)]
+                $minutes = @(0..30 | Where-Object { $rnd.Next(100) -lt $keep } | ForEach-Object { $_ * $step + $phase + $(if ($n % 6 -eq 0) { $rnd.Next(2) } else { 0 }) } | Sort-Object -Unique)
+                if ($minutes.Count -eq 0) { $minutes = @(7) }
+                $list.Add((New-MockSeries -Label ('s' + $j) -Minutes $minutes -Period $(if ($minutes.Count -gt 1) { $step * 60 } else { 0 })))
+            }
+            $dataset = [pscustomobject]@{ Series = $list; Period = 300.0; DisplayName = 'mock' }
+            $script:ChartDataSheet = New-MockSheet; $script:ChartDataNextCol = 1
+            $source = Write-ChartSource -Workbook $null -Dataset $dataset
+            # Range は最後に取得した範囲。共有の表は、値を書いた範囲のうち最後のもの
+            $table = @($script:ChartDataSheet.Ranges | Where-Object { $null -ne $_.Value2 })[-1].Value2
+            Assert-Equal ($table.GetLength(1) - 1) $source.ColumnCount '共有の表の列数'
+            $col = 0; $markCol = $source.ColumnCount - $source.Marks.Count
+            foreach ($item in $source.Items) {
+                $script:ChartDataSheet = New-MockSheet; $script:ChartDataNextCol = 1
+                $own = Write-ChartSeriesData -Workbook $null -Series $item.Series -DatasetPeriod 300
+                $expected = Get-LineRun -Array $script:ChartDataSheet.Ranges[0].Value2 -XCol 0 -YCol 1
+                if ($null -ne $item.Info) { $ownSeries++; continue }
+                $sharedSeries++; $col++
+                if ((Get-LineRun -Array $table -XCol 0 -YCol $col) -cne $expected) { throw ('時刻の列を共有すると線のつながりが変わります: {0}' -f $expected) }
+                if ($own.AllIsolated -ne ($item.Mark -eq 'All')) { throw 'すべて孤立点の系列の判定が異なります' }
+                if ($null -ne $own.MarkXAddr) {
+                    $markCol++
+                    $marksOwn = (Get-LineRun -Array $script:ChartDataSheet.Ranges[2].Value2 -XCol 0 -YCol 1) -replace ' / ', ' '
+                    if (((Get-LineRun -Array $table -XCol 0 -YCol $markCol) -replace ' / ', ' ') -cne $marksOwn) { throw '孤立点が異なります' }
+                }
+            }
+            Assert-Equal $markCol $source.ColumnCount '孤立点用の列の数'
+        }
+    }
+    Assert-Equal ($sharedSeries -gt 40 -and $ownSeries -gt 12) $true ('共有 {0} 系列・個別 {1} 系列で一致' -f $sharedSeries, $ownSeries)
+    # 1 つのグラフに表示できる 255 系列を超える分は、件数を数えて表示から外す
+    $list = [Collections.Generic.List[object]]::new()
+    for ($j = 0; $j -lt 260; $j++) { $list.Add((New-MockSeries -Label ('s' + $j) -Minutes $(if ($j -eq 0) { 0, 5, 20, 40, 45 } else { 0, 5 }) -Period 300)) }
+    $script:ChartDataSheet = New-MockSheet; $script:ChartDataNextCol = 1
+    $source = Write-ChartSource -Workbook $null -Dataset ([pscustomobject]@{ Series = $list; Period = 300.0; DisplayName = 'mock' })
+    Assert-Equal $source.Items.Count 255 '255 系列までを表示'
+    Assert-Equal $source.Dropped 6 '表示できない 5 系列と孤立点 1 件を数える'
+    $script:ChartDataSheet = $null
+
+    # 起動用バッチ: Explorer は空白の無いパスを引用符で囲まないため、& を含むパスが途中で切れないこと
+    if ($env:OS -eq 'Windows_NT') {
+        $amp = Join-Path $work 'R&D'
+        [void][IO.Directory]::CreateDirectory($amp)
+        try {
+            [IO.File]::WriteAllText((Join-Path $amp 'cpu.csv'), "Timestamp,v`n2026-01-01,1`n2026-01-02,2")
+            $bat = Join-Path $root 'CloudWatchCsvToExcel.bat'
+            $info = [Diagnostics.ProcessStartInfo]::new((Join-Path $env:SystemRoot 'System32\cmd.exe'), ('/c ""{0}" {1}\cpu.csv -CheckOnly"' -f $bat, $amp))
+            $info.UseShellExecute = $false; $info.RedirectStandardInput = $true; $info.RedirectStandardOutput = $true; $info.RedirectStandardError = $true; $info.CreateNoWindow = $true
+            $proc = [Diagnostics.Process]::Start($info)
+            $proc.StandardInput.Close()
+            $errText = $proc.StandardError.ReadToEndAsync()
+            $outText = $proc.StandardOutput.ReadToEnd()
+            $proc.WaitForExit()
+            Assert-Equal $proc.ExitCode 0 ('& を含むパスのドロップ: ' + $outText + $errText.Result)
+        }
+        finally { Remove-Item -LiteralPath $amp -Recurse -Force }
     }
 
     if ($WithExcel) {
-        $report = Join-Path $work 'sample.xlsx'
-        powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File $converter $samples -OutputPath $report -NoOpen
-        Assert-Equal $LASTEXITCODE 0 'Excel 変換の終了コード'
+        $convert.WaitForExit()
+        Assert-Equal $convert.ExitCode 0 ('Excel 変換の終了コード: ' + (Get-Content -LiteralPath $convertLog -Raw))
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $archive = [IO.Compression.ZipFile]::OpenRead($report)
         try {
@@ -496,10 +725,76 @@ Timestamp,,
             Assert-Equal ([regex]::Matches($s2Xml, '<hyperlink ').Count) 8 '一覧シートの全行ハイパーリンク'
         }
         finally { $archive.Dispose() }
+
+        # 1 件だけ作成に失敗しても他のグラフは残り、作りかけのシートは残らない。
+        # 全角記号を含む名前・「=」で始まる名前・多系列・間隔の混在・孤立点も同時に確認する
+        $odd = Join-Path $work 'odd'
+        [void][IO.Directory]::CreateDirectory($odd)
+        $t0 = [datetime]'2026-12-01'
+        $body = "`n" + ((0..11 | ForEach-Object { '{0:yyyy-MM-ddTHH:mm:ssZ},{1}' -f $t0.AddMinutes(5 * $_), $_ }) -join "`n")
+        [IO.File]::WriteAllText((Join-Path $odd '01_CPU（本番／検証）：1.csv'), "Timestamp,cpu$body")
+        [IO.File]::WriteAllText((Join-Path $odd '02_失敗させる.csv'), "Timestamp,v$body")
+        [IO.File]::WriteAllText((Join-Path $odd '=1+1.csv'), "Timestamp,=1+1$body")
+        $rows = for ($i = 0; $i -lt 60; $i++) {
+            $cells = for ($j = 0; $j -lt 40; $j++) { if ($j -lt 30) { if ($j -eq 3 -and $i -notin 0, 5, 10, 30, 45, 50) { '' } elseif ($i % 5 -eq 0) { $i + $j } else { '' } } else { $i * $j } }
+            '{0:yyyy-MM-ddTHH:mm:ssZ},{1}' -f $t0.AddMinutes($i), ($cells -join ',')
+        }
+        [IO.File]::WriteAllText((Join-Path $odd '03_多系列.csv'), ('Timestamp,' + ((0..39 | ForEach-Object { "s$_" }) -join ',') + "`n" + ($rows -join "`n")))
+        $partial = Join-Path $work 'partial.xlsx'
+        try {
+            $exit = & {
+                . $converter $odd -OutputPath $partial -NoOpen
+                $original = ${function:Write-ChartSource}
+                function Write-ChartSource {
+                    param($Workbook, $Dataset)
+                    if ($Dataset.Title -eq '失敗させる') { throw 'テスト用の失敗' }
+                    & $original -Workbook $Workbook -Dataset $Dataset
+                }
+                $script:ExcelApp = $null; $script:ExcelBook = $null
+                try { $null = Invoke-Main 6>$null }
+                finally {
+                    $script:ChartDataSheets.Clear(); $script:ChartDataSheet = $null
+                    if ($script:ExcelApp) { Stop-ExcelApplication -App $script:ExcelApp -Workbook $script:ExcelBook }
+                }
+                return $script:ExitCode
+            }
+            Assert-Equal $exit 2 '一部のグラフの作成に失敗した場合は警告あり'
+        }
+        finally { Remove-Item -LiteralPath $odd -Recurse -Force }
+
+        $app = Start-ExcelApplication
+        try {
+            $app.DisplayAlerts = $false
+            $book = $app.Workbooks.Open($partial, 0, $true)
+            $names = @(foreach ($ws in $book.Worksheets) { $ws.Name }) -join '|'
+            Assert-Equal $names 'ダッシュボード|一覧|=1+1|CPU（本番_検証）_1|多系列|グラフ用データ' '失敗した CSV 以外のシートを作成'
+            $dash = $book.Worksheets.Item(1)
+            Assert-Equal $dash.ChartObjects().Count 3 '失敗した CSV の場所を空けずにグラフを並べる'
+            Assert-Equal $dash.ChartObjects(1).Chart.ChartTitle.Text '=1+1' '「=」で始まるタイトル'
+            Assert-Equal $dash.ChartObjects(2).Chart.ChartTitle.Text 'CPU（本番／検証）：1' 'タイトルは全角記号のまま'
+            # 40 系列 + 孤立点用の補助系列 1 本。1 分間隔の 10 系列は 5 分間隔の系列の後ろに CSV の順で並ぶ
+            $chart = $dash.ChartObjects(3).Chart
+            Assert-Equal $chart.SeriesCollection().Count 41 '多系列と孤立点'
+            Assert-Equal $chart.Legend.LegendEntries().Count 40 '孤立点用の系列は凡例に表示しない'
+            Assert-Equal (@(1..40 | ForEach-Object { $chart.SeriesCollection($_).Name }) -join ',') (@(0..39 | ForEach-Object { "s$_" }) -join ',') '系列は CSV の順'
+            Assert-Equal $chart.SeriesCollection(31).Border.Color (ConvertTo-ExcelColor $script:CwPalette[10]) '系列の色は CSV の順'
+            $book.Close($false)
+            # 付属サンプルの一覧: 桁の多い平均も ##### にならない
+            $book = $app.Workbooks.Open($report, 0, $true)
+            $list = $book.Worksheets.Item(2)
+            $hidden = @(foreach ($r in 5..11) { foreach ($c in 4..13) { if ($list.Cells($r, $c).Text -like '#*') { "$r,$c" } } })
+            Assert-Equal $hidden.Count 0 ('一覧の数値が列幅に収まる: ' + ($hidden -join ' '))
+            $book.Close($false)
+        }
+        finally {
+            $app.Quit()
+            [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($app)
+        }
     }
     Write-Host ("成功 {0} 件" -f $script:Checks)
 }
 finally {
+    if ($null -ne $convert -and -not $convert.HasExited) { $convert.WaitForExit() }
     # 今回のテスト専用に作成した一時ディレクトリ内のファイルのみを削除。
     Get-ChildItem -LiteralPath $work -File | Remove-Item
     [IO.Directory]::Delete($work)
